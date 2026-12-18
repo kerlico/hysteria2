@@ -18,14 +18,6 @@ namespace kerlico {
 
 namespace {
 
-// QUIC varint (RFC 9000 §16): 2/4/8/16-byte big-endian prefixes.
-size_t varint_size(uint64_t value) {
-    if (value < (1ULL << 6)) return 1;
-    if (value < (1ULL << 14)) return 2;
-    if (value < (1ULL << 30)) return 4;
-    return 8;
-}
-
 void write_varint(std::vector<uint8_t>& out, uint64_t value) {
     if (value < (1ULL << 6)) {
         out.push_back(uint8_t(value));
@@ -172,7 +164,7 @@ struct Hy2Inbound::Impl {
     // The user-facing TCP flow: buffered reads from the QUIC stream.
     class Hy2Stream : public InboundStream {
     public:
-        explicit Hy2Stream(lsquic_stream_t* stream) : quic_(stream) {}
+        Hy2Stream() = default;
 
         size_t read(uint8_t* buffer, size_t capacity) override {
             std::unique_lock<std::mutex> lock(mutex_);
@@ -214,8 +206,7 @@ struct Hy2Inbound::Impl {
         void report_connect(bool) override {}
 
     private:
-        lsquic_stream_t* quic_;
-        std::mutex mutex_, write_mutex_;
+            std::mutex mutex_, write_mutex_;
         std::condition_variable ready_;
         std::deque<std::vector<uint8_t>> pending_;
         bool closed_{false};
@@ -359,7 +350,7 @@ struct Hy2Inbound::Impl {
         std::vector<uint8_t> initial(ctx_->request_bytes.begin() + static_cast<long>(need),
                                      ctx_->request_bytes.end());
 
-        auto user_stream = std::make_shared<Hy2Stream>(s);
+        auto user_stream = std::make_shared<Hy2Stream>();
         auto stream_raw = user_stream.get();
         user_stream->set_writer([s](const uint8_t* data, size_t length) {
             // Buffered write: keep bytes for the on_write flush.
@@ -565,7 +556,7 @@ bool Hy2Inbound::listen(const std::string& address, uint16_t port,
     settings.es_ua = "kerlico/hy2";
 
     static const struct lsquic_hset_if hset_if = {
-        hsi_create, hsi_prepare, hsi_process_header, hsi_discard,
+        hsi_create, hsi_prepare, hsi_process_header, hsi_discard, {},
     };
 
     static struct lsquic_stream_if stream_if;
