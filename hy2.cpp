@@ -498,9 +498,28 @@ Hy2Inbound::~Hy2Inbound() {
     if (impl_->ssl_ctx) SSL_CTX_free(impl_->ssl_ctx);
 }
 
-void Hy2Inbound::add_user(const Hy2Account& account) {
+bool Hy2Inbound::add_user(const Hy2Account& account) {
+    if (account.email.empty() || account.password.empty()) return false;
     std::lock_guard<std::mutex> lock(impl_->users_mutex);
+    for (auto it = impl_->credentials.begin(); it != impl_->credentials.end();) {
+        it = (it->second == account.email) ? impl_->credentials.erase(it) : std::next(it);
+    }
     impl_->credentials[account.password] = account.email;
+    return true;
+}
+
+bool Hy2Inbound::remove_user(const std::string& email) {
+    std::lock_guard<std::mutex> lock(impl_->users_mutex);
+    bool removed = false;
+    for (auto it = impl_->credentials.begin(); it != impl_->credentials.end();) {
+        if (it->second == email) {
+            it = impl_->credentials.erase(it);
+            removed = true;
+        } else {
+            ++it;
+        }
+    }
+    return removed;
 }
 
 bool Hy2Inbound::listen(const std::string& address, uint16_t port,

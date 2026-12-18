@@ -37,7 +37,8 @@ public:
 
     bool listen(const std::string& address, uint16_t port, const std::string& cert_pem,
                 const std::string& key_pem, bool allow_udp = true);
-    void add_user(const Hy2Account& account);
+    bool add_user(const Hy2Account& account);
+    bool remove_user(const std::string& email);
 
 private:
     struct Impl;
