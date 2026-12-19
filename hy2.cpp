@@ -45,7 +45,7 @@ constexpr size_t kMaxPaddingLen = 4096;
 constexpr size_t kMaxUdpPayload = 65527;
 constexpr size_t kMaxPartialPackets = 128;
 constexpr size_t kMaxPartialBytes = 1024 * 1024;
-constexpr size_t kMaxStreamBacklog = 1024 * 1024;
+constexpr size_t kMaxStreamBacklog = 256 * 1024;
 constexpr auto kFragmentTtl = std::chrono::seconds(5);
 constexpr auto kHandshakeTimeout = std::chrono::seconds(6);
 constexpr auto kUdpLandingIdleTimeout = std::chrono::seconds(5);
@@ -472,9 +472,9 @@ private:
 // engine event loop; avoids per-packet obfs vector reallocations and supports
 // Linux recvmmsg/sendmmsg batching).
 struct UdpIoScratch {
-    static constexpr size_t kBatchSize = 32;
+    static constexpr size_t kBatchSize = 16;
 #ifdef __linux__
-    static constexpr size_t kRxSlotSize = 8192;
+    static constexpr size_t kRxSlotSize = 2048;
     std::vector<uint8_t> rx_slab;
     std::array<sockaddr_storage, kBatchSize> rx_peers{};
     std::array<struct iovec, kBatchSize> rx_iov{};
@@ -492,14 +492,13 @@ struct UdpIoScratch {
             rx_msgs[k].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
             rx_msgs[k].msg_hdr.msg_iov = &rx_iov[k];
             rx_msgs[k].msg_hdr.msg_iovlen = 1;
-            tx_obfs_batch[k].reserve(2048);
         }
     }
 #else
     std::vector<uint8_t> rx_single;
     std::vector<uint8_t> tx_obfs_single;
 
-    UdpIoScratch() : rx_single(64 * 1024) { tx_obfs_single.reserve(2048); }
+    UdpIoScratch() : rx_single(16 * 1024) {}
 #endif
 
     UdpIoScratch(const UdpIoScratch&) = delete;
@@ -1044,10 +1043,19 @@ public:
         return take;
     }
 
+    void clear() noexcept {
+        head_ = 0;
+        size_ = 0;
+        std::vector<uint8_t>().swap(buf_);
+    }
+
     void consume(size_t n) noexcept {
         if (n >= size_) {
             head_ = 0;
             size_ = 0;
+            if (buf_.size() > 64 * 1024) {
+                std::vector<uint8_t>().swap(buf_);
+            }
             return;
         }
         head_ = (head_ + n) & (buf_.size() - 1);
@@ -1072,7 +1080,7 @@ private:
     void reserve_extra(size_t extra) {
         const size_t needed = size_ + extra;
         if (needed <= buf_.size()) return;
-        size_t new_cap = buf_.empty() ? (32 * 1024) : buf_.size();
+        size_t new_cap = buf_.empty() ? (16 * 1024) : buf_.size();
         while (new_cap < needed) {
             new_cap <<= 1;
         }
@@ -1230,6 +1238,7 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
             remote_eof = true;
             stream = nullptr;
             mailbox.reset();
+            tx_buf.clear();
             write_queued.store(false, std::memory_order_release);
             if (!resp_ready) {
                 resp_ready = true;
@@ -2146,12 +2155,12 @@ bool Hy2Inbound::listen(const std::string& address, uint16_t port,
     lsquic_engine_init_settings(&settings, LSENG_HTTP_SERVER);
     settings.es_datagrams = 1;
     settings.es_ext_http_prio = 0;
-    settings.es_init_max_streams_bidi = 256;
-    settings.es_init_max_data = 16 * 1024 * 1024;
-    settings.es_init_max_stream_data_bidi_remote = 6 * 1024 * 1024;
-    settings.es_init_max_stream_data_bidi_local = 6 * 1024 * 1024;
-    settings.es_max_cfcw = 16 * 1024 * 1024;
-    settings.es_max_sfcw = 6 * 1024 * 1024;
+    settings.es_init_max_streams_bidi = 128;
+    settings.es_init_max_data = 2 * 1024 * 1024;
+    settings.es_init_max_stream_data_bidi_remote = 512 * 1024;
+    settings.es_init_max_stream_data_bidi_local = 512 * 1024;
+    settings.es_max_cfcw = 2 * 1024 * 1024;
+    settings.es_max_sfcw = 512 * 1024;
     settings.es_ua = "kerlico/hy2";
 
     static const struct lsquic_stream_if kServerStreamIf = [] {
@@ -2338,12 +2347,12 @@ public:
         settings.es_datagrams = 1;
         settings.es_ext_http_prio = 0;
         settings.es_handshake_to = 5 * 1000 * 1000;
-        settings.es_init_max_streams_bidi = 256;
-        settings.es_init_max_data = 16 * 1024 * 1024;
-        settings.es_init_max_stream_data_bidi_local = 6 * 1024 * 1024;
-        settings.es_init_max_stream_data_bidi_remote = 6 * 1024 * 1024;
-        settings.es_max_cfcw = 16 * 1024 * 1024;
-        settings.es_max_sfcw = 6 * 1024 * 1024;
+        settings.es_init_max_streams_bidi = 128;
+        settings.es_init_max_data = 2 * 1024 * 1024;
+        settings.es_init_max_stream_data_bidi_local = 512 * 1024;
+        settings.es_init_max_stream_data_bidi_remote = 512 * 1024;
+        settings.es_max_cfcw = 2 * 1024 * 1024;
+        settings.es_max_sfcw = 512 * 1024;
         settings.es_ping_period = 15;
         settings.es_ping_without_streams = 1;
         settings.es_ua = "kerlico/hy2";
