@@ -448,6 +448,7 @@ bool slice_hy2_udp_datagram(uint32_t session_id, uint16_t next_packet_id,
                             size_t payload_len, size_t max_dg_bytes,
                             std::deque<std::vector<uint8_t>>& out_frames) {
     if (payload_len > kMaxUdpPayload) return false;
+    max_dg_bytes = std::min<size_t>(max_dg_bytes, 1100);
     size_t hdr_len = 8 + varint_len(address.size()) + address.size();
     if (max_dg_bytes <= hdr_len) return false;
     size_t chunk = std::max<size_t>(1, max_dg_bytes - hdr_len);
@@ -1438,9 +1439,14 @@ struct Hy2Inbound::Impl {
             return -1;
         }
         if (cctx->dg_wire_frames.front().size() > sz) {
-            // Current packet has less room than planned; drop or wait for fresh packet.
-            cctx->dg_wire_frames.pop_front();
+            if (cctx->dg_wire_frames.front().size() > 1150) {
+                cctx->dg_wire_frames.pop_front();
+            } else {
+                lsquic_conn_set_min_datagram_size(c, cctx->dg_wire_frames.front().size());
+                lsquic_conn_want_datagram_write(c, 1);
+            }
             if (cctx->dg_wire_frames.empty() && cctx->dg_pending.empty()) {
+                lsquic_conn_set_min_datagram_size(c, 0);
                 lsquic_conn_want_datagram_write(c, 0);
             }
             return -1;
@@ -1449,6 +1455,8 @@ struct Hy2Inbound::Impl {
         size_t flen = frame.size();
         std::memcpy(buf, frame.data(), flen);
         cctx->dg_wire_frames.pop_front();
+        lsquic_conn_set_min_datagram_size(
+            c, cctx->dg_wire_frames.empty() ? 0 : cctx->dg_wire_frames.front().size());
         if (!cctx->dg_wire_frames.empty() || !cctx->dg_pending.empty()) {
             lsquic_conn_want_datagram_write(c, 1);
         } else {
@@ -2450,8 +2458,14 @@ private:
             return -1;
         }
         if (self->dg_wire_frames_.front().size() > sz) {
-            self->dg_wire_frames_.pop_front();
+            if (self->dg_wire_frames_.front().size() > 1150) {
+                self->dg_wire_frames_.pop_front();
+            } else {
+                lsquic_conn_set_min_datagram_size(c, self->dg_wire_frames_.front().size());
+                lsquic_conn_want_datagram_write(c, 1);
+            }
             if (self->dg_wire_frames_.empty() && self->dg_pending_.empty()) {
+                lsquic_conn_set_min_datagram_size(c, 0);
                 lsquic_conn_want_datagram_write(c, 0);
             }
             return -1;
@@ -2460,6 +2474,8 @@ private:
         size_t flen = frame.size();
         std::memcpy(buf, frame.data(), flen);
         self->dg_wire_frames_.pop_front();
+        lsquic_conn_set_min_datagram_size(
+            c, self->dg_wire_frames_.empty() ? 0 : self->dg_wire_frames_.front().size());
         if (!self->dg_wire_frames_.empty() || !self->dg_pending_.empty()) {
             lsquic_conn_want_datagram_write(c, 1);
         } else {
