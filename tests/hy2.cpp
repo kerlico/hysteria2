@@ -784,6 +784,82 @@ int main() {
         }
     }
 
+    // 9. P0 + P1 regressions: on_dg_write tiny-sz preservation, Salamander -8B MTU, rx_pipe backpressure.
+    {
+        // 9a. on_dg_write with tiny `sz` preserves `dg_pending` queue (never wipes it).
+        std::deque<hy2_internal::PendingOutDatagram> pending;
+        std::deque<std::vector<uint8_t>> wire_frames;
+        uint16_t pid = 1;
+        pending.push_back({1, "127.0.0.1:53", std::vector<uint8_t>(600, 0x11)});
+        pending.push_back({1, "127.0.0.1:53", std::vector<uint8_t>(100, 0x22)});
+        pending.push_back({2, "127.0.0.1:5353", std::vector<uint8_t>(200, 0x33)});
+
+        uint8_t out_buf[1200]{};
+        assert(hy2_internal::hy2_write_next_datagram(nullptr, out_buf, /*sz=*/12, pending,
+                                                     wire_frames, pid) == -1);
+        assert(pending.size() == 3);
+        assert(wire_frames.empty());
+
+        // Once a full-MTU packet budget is available, all 3 datagrams emit cleanly.
+        int emitted = 0;
+        while (!pending.empty() || !wire_frames.empty()) {
+            ssize_t w = hy2_internal::hy2_write_next_datagram(nullptr, out_buf, /*sz=*/1100,
+                                                              pending, wire_frames, pid);
+            assert(w > 0);
+            ++emitted;
+        }
+        assert(emitted == 3);
+
+        // An individually unsendable datagram (> 65527B) is dropped without wiping following packets.
+        pending.push_back({1, "127.0.0.1:53", std::vector<uint8_t>(70000, 0xFF)});
+        pending.push_back({1, "127.0.0.1:53", std::vector<uint8_t>(64, 0x44)});
+        ssize_t w = hy2_internal::hy2_write_next_datagram(nullptr, out_buf, /*sz=*/1100, pending,
+                                                          wire_frames, pid);
+        assert(w > 64);
+        assert(pending.empty() && wire_frames.empty());
+
+        // 9b. Salamander -8B PLPMTU adjustment (IPv6 min MTU 1280B, Ethernet 1500B).
+        struct lsquic_engine_settings s_v6{};
+        lsquic_engine_init_settings(&s_v6, LSENG_HTTP_SERVER);
+        hy2_internal::apply_hy2_plpmtu_settings(s_v6, AF_INET6, true);
+        assert(s_v6.es_base_plpmtu == 1224);
+        assert(s_v6.es_max_plpmtu == 1444);
+
+        struct lsquic_engine_settings s_v4{};
+        lsquic_engine_init_settings(&s_v4, LSENG_HTTP);
+        hy2_internal::apply_hy2_plpmtu_settings(s_v4, AF_INET, true);
+        assert(s_v4.es_base_plpmtu == 1200);
+        assert(s_v4.es_max_plpmtu == 1464);
+
+        struct lsquic_engine_settings s_off{};
+        lsquic_engine_init_settings(&s_off, LSENG_HTTP);
+        hy2_internal::apply_hy2_plpmtu_settings(s_off, AF_INET6, false);
+        assert(s_off.es_base_plpmtu == 0);
+        assert(s_off.es_max_plpmtu == 0);
+
+        // 9c. rx_pipe QUIC flow-control backpressure pause & resume across 1.5 MiB transfer.
+        auto bp_land = make_hy2_landing(Hy2LandingConfig{
+            "127.0.0.1", hy2_port, "hy2-secret", "localhost", true, "", "", nullptr});
+        auto bp_stream = bp_land(Destination{"hy2-echo.test", echo_port, Transport::Tcp});
+        assert(bp_stream != nullptr);
+
+        std::vector<uint8_t> big(1536 * 1024);
+        for (size_t i = 0; i < big.size(); ++i) {
+            big[i] = static_cast<uint8_t>((i * 29 + 11) & 0xFF);
+        }
+        std::thread writer([&]() {
+            write_stream_all(*bp_stream, big.data(), big.size());
+            bp_stream->close_write();
+        });
+        // Pause reader so rx_pipe crosses kMaxStreamBacklog (256 KiB) and triggers wantread(0),
+        // then drain and verify wantread(1) resumes cleanly with zero data loss.
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::vector<uint8_t> got(big.size());
+        read_stream_exact(*bp_stream, got.data(), got.size());
+        writer.join();
+        assert(got == big);
+    }
+
     std::printf("hy2 inbound + landing end-to-end tests ok\n");
     return 0;
 }

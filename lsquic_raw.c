@@ -77,14 +77,21 @@ static int hy2_autodetect_readable(struct lsquic_stream* stream) {
 
     const unsigned char* p = df->df_data + df->df_read_off;
     /* Official Hysteria 2 TCPRequest starts with 2-byte QUIC varint 0x401
-     * encoded as [0x44, 0x01]. */
-    if (p[0] == 0x44 && (avail == 1 || p[1] == 0x01)) {
-        hy2_lsquic_stream_make_raw(stream);
-        return hy2_raw_stream_readable(stream);
+     * encoded as [0x44, 0x01]. Genuine HTTP/3 request streams start with a
+     * HEADERS frame (0x01) or a GREASE frame (0x21). Any other leading byte
+     * (e.g. Shadowrocket/extension bidirectional streams) is routed to raw mode
+     * so Hy2's stream handler can reset only that stream instead of letting
+     * lsquic's H3 parser abort the entire QUIC connection with H3_FRAME_UNEXPECTED. */
+    if (p[0] == 0x01 || p[0] == 0x21) {
+        stream->sm_readable = g_orig_http_readable;
+        return g_orig_http_readable ? g_orig_http_readable(stream) : 0;
+    }
+    if (p[0] == 0x44 && avail == 1 && !df->df_fin) {
+        return 0;
     }
 
-    stream->sm_readable = g_orig_http_readable;
-    return g_orig_http_readable ? g_orig_http_readable(stream) : 0;
+    hy2_lsquic_stream_make_raw(stream);
+    return hy2_raw_stream_readable(stream);
 }
 
 void hy2_lsquic_stream_install_detector(lsquic_stream_t* stream) {

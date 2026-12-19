@@ -46,10 +46,21 @@ constexpr size_t kMaxUdpPayload = 65527;
 constexpr size_t kMaxPartialPackets = 128;
 constexpr size_t kMaxPartialBytes = 1024 * 1024;
 constexpr size_t kMaxStreamBacklog = 256 * 1024;
+constexpr size_t kMaxUdpTargetsPerConn = 256;
+constexpr uint16_t kSalamanderOverhead = 8;
+constexpr uint16_t kHy2BasePlpmtuV4 = 1200;
+constexpr uint16_t kHy2BasePlpmtuV6 = 1232;
+constexpr uint16_t kHy2MaxPlpmtuV4 = 1472;
+constexpr uint16_t kHy2MaxPlpmtuV6 = 1452;
 constexpr auto kFragmentTtl = std::chrono::seconds(5);
 constexpr auto kHandshakeTimeout = std::chrono::seconds(6);
 constexpr auto kUdpLandingIdleTimeout = std::chrono::seconds(5);
-constexpr auto kUdpTargetIdleTimeout = std::chrono::seconds(30);
+constexpr auto kUdpTargetIdleTimeout = std::chrono::seconds(300);
+
+void apply_hy2_plpmtu_settings(struct lsquic_engine_settings& settings,
+                               int family, bool salamander_enabled) {
+    hy2_internal::apply_hy2_plpmtu_settings(settings, family, salamander_enabled);
+}
 
 void ensure_lsquic_global_init() {
     static std::once_flag once;
@@ -304,14 +315,14 @@ std::vector<uint8_t> encode_tcp_response(bool ok, const std::string& message) {
     return out;
 }
 
-enum class FrameParse { NeedMore, Invalid, Ok };
+enum class FrameParse { NeedMore, Invalid, UnknownStreamType, Ok };
 
 FrameParse try_parse_tcp_request(const std::vector<uint8_t>& buf, std::string& out_host,
                                  uint16_t& out_port, size_t& out_consumed) {
     size_t at = 0;
     uint64_t id = 0;
     if (!read_varint(buf.data(), buf.size(), at, id)) return FrameParse::NeedMore;
-    if (id != kTcpRequestId) return FrameParse::Invalid;
+    if (id != kTcpRequestId) return FrameParse::UnknownStreamType;
 
     uint64_t addr_len = 0;
     if (!read_varint(buf.data(), buf.size(), at, addr_len)) return FrameParse::NeedMore;
@@ -559,6 +570,10 @@ int hy2_send_packets_io(int fd, const SalamanderCodec& salamander,
                     ++idx;
                 } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
                     break;
+                } else if (errno == EMSGSIZE) {
+                    // Propagate EMSGSIZE cleanly so lsquic DPLPMTUD knows the
+                    // packet at `sent` did not fit instead of silently counting it.
+                    return sent;
                 } else if (ignore_send_err) {
                     ++sent;
                     ++idx;
@@ -569,6 +584,9 @@ int hy2_send_packets_io(int fd, const SalamanderCodec& salamander,
         } else {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 break;
+            }
+            if (errno == EMSGSIZE) {
+                return sent;
             }
             if (ignore_send_err) {
                 ++sent;
@@ -609,6 +627,8 @@ int hy2_send_packets_io(int fd, const SalamanderCodec& salamander,
             ++sent;
         } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
             break;
+        } else if (errno == EMSGSIZE) {
+            return sent;
         } else if (ignore_send_err) {
             ++sent;
         } else {
@@ -876,12 +896,7 @@ private:
     size_t total_bytes_{0};
 };
 
-// Pending whole application UDP datagram queued for on_dg_write slicing.
-struct PendingOutDatagram {
-    uint32_t session_id{};
-    std::string address;
-    std::vector<uint8_t> payload;
-};
+using PendingOutDatagram = hy2_internal::PendingOutDatagram;
 
 // --- HTTP/3 HeaderSet decoding for both server and client ---
 
@@ -1185,10 +1200,12 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
     bool reset_error{false};
     bool fin_after_tx{false};
     bool engine_closed{false};
+    bool rx_paused{false};
     uint32_t tx_waiters{0};
     lsquic_stream_t* stream{nullptr};
     std::weak_ptr<EngineMailbox> mailbox;
     std::atomic<bool> write_queued{false};
+    std::atomic<bool> read_resume_queued{false};
 
     void schedule_wantwrite_if_needed(const std::shared_ptr<EngineMailbox>& mb) {
         if (!mb) return;
@@ -1208,6 +1225,35 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
         });
     }
 
+    std::shared_ptr<EngineMailbox> maybe_resume_wantread_locked() {
+        if (rx_paused && !remote_eof && !engine_closed && stream &&
+            rx_pipe.size() < kMaxStreamBacklog / 2 &&
+            !read_resume_queued.exchange(true, std::memory_order_acq_rel)) {
+            return mailbox.lock();
+        }
+        return nullptr;
+    }
+
+    void schedule_wantread_if_needed(const std::shared_ptr<EngineMailbox>& mb) {
+        if (!mb) return;
+        std::weak_ptr<QuicTcpBridge> weak_br = shared_from_this();
+        mb->post([weak_br]() {
+            if (auto br = weak_br.lock()) {
+                lsquic_stream_t* st = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(br->mutex);
+                    br->read_resume_queued.store(false, std::memory_order_release);
+                    if (br->stream && !br->remote_eof && !br->engine_closed &&
+                        br->rx_pipe.size() < kMaxStreamBacklog) {
+                        br->rx_paused = false;
+                        st = br->stream;
+                    }
+                }
+                if (st) lsquic_stream_wantread(st, 1);
+            }
+        });
+    }
+
     void push_rx(const uint8_t* data, size_t len) {
         if (len == 0) return;
         {
@@ -1221,6 +1267,7 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
         {
             std::lock_guard<std::mutex> lock(mutex);
             remote_eof = true;
+            rx_paused = false;
             if (is_error) reset_error = true;
             if (!resp_ready) {
                 resp_ready = true;
@@ -1236,10 +1283,12 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
             std::lock_guard<std::mutex> lock(mutex);
             engine_closed = true;
             remote_eof = true;
+            rx_paused = false;
             stream = nullptr;
             mailbox.reset();
             tx_buf.clear();
             write_queued.store(false, std::memory_order_release);
+            read_resume_queued.store(false, std::memory_order_release);
             if (!resp_ready) {
                 resp_ready = true;
                 resp_ok = false;
@@ -1250,13 +1299,46 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
     }
 
     size_t blocking_read(uint8_t* buffer, size_t capacity) {
-        std::unique_lock<std::mutex> lock(mutex);
-        rx_cv.wait(lock, [&] { return !rx_pipe.empty() || remote_eof; });
-        if (!rx_pipe.empty()) {
-            return rx_pipe.pop_front(buffer, capacity);
+        std::shared_ptr<EngineMailbox> mb;
+        size_t copied = 0;
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            rx_cv.wait(lock, [&] { return !rx_pipe.empty() || remote_eof; });
+            if (!rx_pipe.empty()) {
+                copied = rx_pipe.pop_front(buffer, capacity);
+                mb = maybe_resume_wantread_locked();
+            } else {
+                if (reset_error) throw OpenError(OpenError::Kind::Transport);
+                return 0;
+            }
         }
-        if (reset_error) throw OpenError(OpenError::Kind::Transport);
-        return 0;
+        schedule_wantread_if_needed(mb);
+        return copied;
+    }
+
+    int64_t blocking_read_sniff(uint8_t* buffer, size_t capacity, int timeout_ms) {
+        if (capacity == 0) return 0;
+        std::shared_ptr<EngineMailbox> mb;
+        size_t copied = 0;
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            auto ready = [&] { return !rx_pipe.empty() || remote_eof; };
+            if (!ready()) {
+                if (timeout_ms <= 0) return -1;
+                if (!rx_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), ready)) {
+                    return -1;
+                }
+            }
+            if (!rx_pipe.empty()) {
+                copied = rx_pipe.pop_front(buffer, capacity);
+                mb = maybe_resume_wantread_locked();
+            } else {
+                if (reset_error) throw OpenError(OpenError::Kind::Transport);
+                return 0;
+            }
+        }
+        schedule_wantread_if_needed(mb);
+        return static_cast<int64_t>(copied);
     }
 
     size_t blocking_write(const uint8_t* data, size_t length) {
@@ -1364,6 +1446,10 @@ public:
         return bridge_->blocking_read(buffer, capacity);
     }
 
+    int64_t read_sniff(uint8_t* buffer, size_t capacity, int timeout_ms) override {
+        return bridge_->blocking_read_sniff(buffer, capacity, timeout_ms);
+    }
+
     size_t write(const uint8_t* data, size_t length) override {
         return bridge_->blocking_write(data, length);
     }
@@ -1460,28 +1546,35 @@ struct Hy2ServerDispatchRefs {
     Stats& stats;
     std::mutex workers_mutex;
     std::condition_variable workers_cv;
-    size_t active_tcp_workers{0};
+    bool stopping{false};
+    size_t active_workers{0};
 
     Hy2ServerDispatchRefs(std::string t, Outbound& ob, Stats& st)
         : tag(std::move(t)), outbound(ob), stats(st) {}
 
-    void enter_tcp() {
+    void mark_stopping() {
         std::lock_guard<std::mutex> lock(workers_mutex);
-        ++active_tcp_workers;
+        stopping = true;
     }
 
-    void leave_tcp() {
+    bool enter_worker() {
+        std::lock_guard<std::mutex> lock(workers_mutex);
+        if (stopping) return false;
+        ++active_workers;
+        return true;
+    }
+
+    void leave_worker() {
         {
             std::lock_guard<std::mutex> lock(workers_mutex);
-            if (active_tcp_workers > 0) --active_tcp_workers;
+            if (active_workers > 0) --active_workers;
         }
         workers_cv.notify_all();
     }
 
-    void wait_tcp_drained() {
+    void wait_all_drained() {
         std::unique_lock<std::mutex> lock(workers_mutex);
-        workers_cv.wait_for(lock, std::chrono::seconds(2),
-                            [&] { return active_tcp_workers == 0; });
+        workers_cv.wait(lock, [&] { return active_workers == 0; });
     }
 };
 
@@ -1529,9 +1622,12 @@ struct Hy2Inbound::Impl {
         std::deque<PendingOutDatagram> dg_pending;
         std::deque<std::vector<uint8_t>> dg_wire_frames;
 
-        std::map<std::pair<uint32_t, std::string>,
-                 std::shared_ptr<Hy2InboundUdpTargetStream>>
-            udp_targets;
+        struct UdpTargetEntry {
+            std::shared_ptr<Hy2InboundUdpTargetStream> stream;
+            std::chrono::steady_clock::time_point last_active{};
+        };
+
+        std::map<std::pair<uint32_t, std::string>, UdpTargetEntry> udp_targets;
         std::set<std::shared_ptr<QuicTcpBridge>> tcp_bridges;
 
         bool is_auth_current() const {
@@ -1546,6 +1642,7 @@ struct Hy2Inbound::Impl {
             Mode::Undecided};
         HeaderSet* hset{nullptr};
         std::vector<uint8_t> req_buf;
+        bool http_replied{false};
         bool tcp_opened{false};
         bool fin_sent{false};
         std::shared_ptr<QuicTcpBridge> bridge;
@@ -1598,8 +1695,8 @@ struct Hy2Inbound::Impl {
         if (cctx->impl) {
             cctx->impl->conns.erase(cctx);
         }
-        for (auto& [_, ustream] : cctx->udp_targets) {
-            if (ustream) ustream->close_input();
+        for (auto& [_, entry] : cctx->udp_targets) {
+            if (entry.stream) entry.stream->close_input();
         }
         cctx->udp_targets.clear();
         for (auto& br : cctx->tcp_bridges) {
@@ -1654,24 +1751,37 @@ struct Hy2Inbound::Impl {
 
         if (sctx->mode == ServerStreamCtx::Mode::HttpAuth ||
             sctx->mode == ServerStreamCtx::Mode::HttpMasquerade) {
-            uint8_t discard[4096];
-            ssize_t n = lsquic_stream_read(s, discard, sizeof(discard));
-            if (n > 0) return;
-            if (n < 0) {
-                if (errno == EWOULDBLOCK || errno == EAGAIN) return;
-                lsquic_stream_close(s);
-                return;
-            }
-            // EOF reached on HTTP/3 request stream -> send HTTP/3 response.
-            if (sctx->mode == ServerStreamCtx::Mode::HttpAuth) {
-                sctx->impl->respond_auth(s, sctx);
-            } else {
-                sctx->impl->respond_masquerade(s, "404");
+            // Reply immediately once HTTP/3 request headers arrive without waiting
+            // for request body EOF/FIN (clients may wait for status 233 before FIN).
+            if (!sctx->http_replied) {
+                sctx->http_replied = true;
+                bool ok_sent = (sctx->mode == ServerStreamCtx::Mode::HttpAuth)
+                                   ? sctx->impl->respond_auth(s, sctx)
+                                   : sctx->impl->respond_masquerade(s, "404");
+                if (ok_sent) {
+                    lsquic_stream_wantread(s, 0);
+                    lsquic_stream_shutdown(s, 0);
+                }
             }
             return;
         }
 
-        // Raw Hysteria 2 0x401 bidirectional TCP stream:
+        // Raw Hysteria 2 0x401 bidirectional TCP stream (or unknown non-H3 bidi stream):
+        if (sctx->tcp_opened && sctx->bridge) {
+            bool paused = false;
+            {
+                std::lock_guard<std::mutex> lock(sctx->bridge->mutex);
+                if (sctx->bridge->rx_pipe.size() >= kMaxStreamBacklog) {
+                    sctx->bridge->rx_paused = true;
+                    paused = true;
+                }
+            }
+            if (paused) {
+                lsquic_stream_wantread(s, 0);
+                return;
+            }
+        }
+
         uint8_t buf[64 * 1024];
         ssize_t n = lsquic_stream_read(s, buf, sizeof(buf));
         if (n < 0) {
@@ -1695,11 +1805,13 @@ struct Hy2Inbound::Impl {
             if (sctx->bridge) {
                 bool saw_eof = false;
                 bool saw_err = false;
+                bool pause_read = false;
                 {
                     std::lock_guard<std::mutex> lock(sctx->bridge->mutex);
                     sctx->bridge->rx_pipe.push_back(buf, static_cast<size_t>(n));
                     for (int extra = 0;
-                         extra < 3 && static_cast<size_t>(n) == sizeof(buf);
+                         extra < 3 && static_cast<size_t>(n) == sizeof(buf) &&
+                         sctx->bridge->rx_pipe.size() < kMaxStreamBacklog;
                          ++extra) {
                         n = lsquic_stream_read(s, buf, sizeof(buf));
                         if (n > 0) {
@@ -1715,6 +1827,11 @@ struct Hy2Inbound::Impl {
                             break;
                         }
                     }
+                    if (!saw_eof && !saw_err &&
+                        sctx->bridge->rx_pipe.size() >= kMaxStreamBacklog) {
+                        sctx->bridge->rx_paused = true;
+                        pause_read = true;
+                    }
                 }
                 sctx->bridge->rx_cv.notify_one();
                 if (saw_err) {
@@ -1724,6 +1841,8 @@ struct Hy2Inbound::Impl {
                     lsquic_stream_wantread(s, 0);
                     lsquic_stream_shutdown(s, 0);
                     sctx->bridge->mark_remote_eof(false);
+                } else if (pause_read) {
+                    lsquic_stream_wantread(s, 0);
                 }
             }
             return;
@@ -1741,6 +1860,13 @@ struct Hy2Inbound::Impl {
             }
             return;
         }
+        if (fp == FrameParse::UnknownStreamType) {
+            // Reset/stop only this unknown bidirectional stream (e.g. Shadowrocket
+            // extensions) without aborting the QUIC connection.
+            lsquic_stream_shutdown(s, 2);
+            lsquic_stream_close(s);
+            return;
+        }
         if (fp == FrameParse::Invalid || !sctx->conn_ctx->is_auth_current()) {
             auto err_resp = encode_tcp_response(false, "invalid destination");
             lsquic_stream_write(s, err_resp.data(), err_resp.size());
@@ -1749,13 +1875,28 @@ struct Hy2Inbound::Impl {
             return;
         }
 
+        auto refs = sctx->impl->dispatch_refs;
+        if (!refs->enter_worker()) {
+            lsquic_stream_close(s);
+            return;
+        }
+
         sctx->tcp_opened = true;
         auto bridge = std::make_shared<QuicTcpBridge>();
         bridge->stream = s;
         bridge->mailbox = sctx->impl->mailbox;
+        bool pause_initial = false;
         if (consumed < sctx->req_buf.size()) {
-            bridge->push_rx(sctx->req_buf.data() + consumed,
-                            sctx->req_buf.size() - consumed);
+            std::lock_guard<std::mutex> lock(bridge->mutex);
+            bridge->rx_pipe.push_back(sctx->req_buf.data() + consumed,
+                                      sctx->req_buf.size() - consumed);
+            if (bridge->rx_pipe.size() >= kMaxStreamBacklog) {
+                bridge->rx_paused = true;
+                pause_initial = true;
+            }
+        }
+        if (pause_initial) {
+            lsquic_stream_wantread(s, 0);
         }
         sctx->req_buf.clear();
         sctx->req_buf.shrink_to_fit();
@@ -1763,14 +1904,12 @@ struct Hy2Inbound::Impl {
         sctx->conn_ctx->tcp_bridges.insert(bridge);
 
         auto user_stream = std::make_shared<Hy2InboundTcpStream>(bridge);
-        auto refs = sctx->impl->dispatch_refs;
         Handoff flow{refs->tag, sctx->conn_ctx->user_email,
                      Destination{std::move(host), port, Transport::Tcp},
                      user_stream};
-        refs->enter_tcp();
         std::thread([refs, flow = std::move(flow)]() mutable {
             refs->outbound.dispatch_node(std::move(flow), refs->stats);
-            refs->leave_tcp();
+            refs->leave_worker();
         }).detach();
     }
 
@@ -1820,13 +1959,46 @@ struct Hy2Inbound::Impl {
         std::string norm_key = dns_wire::normalize_host(complete->host) + ":" +
                                std::to_string(complete->port);
         auto map_key = std::make_pair(complete->session_id, norm_key);
+        const auto now = std::chrono::steady_clock::now();
 
         std::shared_ptr<Hy2InboundUdpTargetStream> target_stream;
         bool spawn = false;
         auto it = cctx->udp_targets.find(map_key);
-        if (it != cctx->udp_targets.end() && !it->second->is_closed()) {
-            target_stream = it->second;
+        if (it != cctx->udp_targets.end() && it->second.stream &&
+            !it->second.stream->is_closed()) {
+            target_stream = it->second.stream;
+            it->second.last_active = now;
         } else {
+            // Reap closed or idle (>300s) UDP targets before creating a new worker.
+            for (auto eit = cctx->udp_targets.begin(); eit != cctx->udp_targets.end();) {
+                bool stale = !eit->second.stream || eit->second.stream->is_closed() ||
+                             (now - eit->second.last_active >= kUdpTargetIdleTimeout);
+                if (stale) {
+                    if (eit->second.stream) eit->second.stream->close_input();
+                    eit = cctx->udp_targets.erase(eit);
+                } else {
+                    ++eit;
+                }
+            }
+            // Cap active UDP target workers per session by evicting the oldest LRU entry.
+            if (cctx->udp_targets.size() >= kMaxUdpTargetsPerConn) {
+                auto oldest = cctx->udp_targets.begin();
+                for (auto cur = std::next(oldest); cur != cctx->udp_targets.end(); ++cur) {
+                    if (cur->second.last_active < oldest->second.last_active) {
+                        oldest = cur;
+                    }
+                }
+                if (oldest != cctx->udp_targets.end()) {
+                    if (oldest->second.stream) oldest->second.stream->close_input();
+                    cctx->udp_targets.erase(oldest);
+                }
+            }
+
+            auto refs = cctx->impl->dispatch_refs;
+            if (!refs->enter_worker()) {
+                return;
+            }
+
             Impl* impl_ptr = cctx->impl;
             auto mb = cctx->impl->mailbox;
             ServerConnCtx* cctx_ptr = cctx;
@@ -1849,7 +2021,7 @@ struct Hy2Inbound::Impl {
                         lsquic_conn_want_datagram_write(cctx_ptr->conn, 1);
                     });
                 });
-            cctx->udp_targets[map_key] = target_stream;
+            cctx->udp_targets[map_key] = ServerConnCtx::UdpTargetEntry{target_stream, now};
             spawn = true;
         }
 
@@ -1871,10 +2043,11 @@ struct Hy2Inbound::Impl {
                     if (impl_ptr->conns.count(cctx_ptr) == 0) return;
                     auto fit = cctx_ptr->udp_targets.find(map_key);
                     if (fit != cctx_ptr->udp_targets.end() &&
-                        fit->second == target_stream) {
+                        fit->second.stream == target_stream) {
                         cctx_ptr->udp_targets.erase(fit);
                     }
                 });
+                refs->leave_worker();
             }).detach();
         }
     }
@@ -1885,60 +2058,25 @@ struct Hy2Inbound::Impl {
             lsquic_conn_want_datagram_write(c, 0);
             return -1;
         }
-        while (cctx->dg_wire_frames.empty() && !cctx->dg_pending.empty()) {
-            PendingOutDatagram next = std::move(cctx->dg_pending.front());
-            cctx->dg_pending.pop_front();
-            uint16_t pid = cctx->next_packet_id++;
-            if (cctx->next_packet_id == 0) cctx->next_packet_id = 1;
-            slice_hy2_udp_datagram(next.session_id, pid, next.address,
-                                   next.payload.data(), next.payload.size(), sz,
-                                   cctx->dg_wire_frames);
-        }
-        if (cctx->dg_wire_frames.empty()) {
-            lsquic_conn_want_datagram_write(c, 0);
-            return -1;
-        }
-        if (cctx->dg_wire_frames.front().size() > sz) {
-            if (cctx->dg_wire_frames.front().size() > 1150) {
-                cctx->dg_wire_frames.pop_front();
-            } else {
-                lsquic_conn_set_min_datagram_size(c, cctx->dg_wire_frames.front().size());
-                lsquic_conn_want_datagram_write(c, 1);
-            }
-            if (cctx->dg_wire_frames.empty() && cctx->dg_pending.empty()) {
-                lsquic_conn_set_min_datagram_size(c, 0);
-                lsquic_conn_want_datagram_write(c, 0);
-            }
-            return -1;
-        }
-        const auto& frame = cctx->dg_wire_frames.front();
-        size_t flen = frame.size();
-        std::memcpy(buf, frame.data(), flen);
-        cctx->dg_wire_frames.pop_front();
-        lsquic_conn_set_min_datagram_size(
-            c, cctx->dg_wire_frames.empty() ? 0 : cctx->dg_wire_frames.front().size());
-        if (!cctx->dg_wire_frames.empty() || !cctx->dg_pending.empty()) {
-            lsquic_conn_want_datagram_write(c, 1);
-        } else {
-            lsquic_conn_want_datagram_write(c, 0);
-        }
-        return static_cast<ssize_t>(flen);
+        return hy2_write_next_datagram(c, buf, sz, cctx->dg_pending,
+                                       cctx->dg_wire_frames, cctx->next_packet_id);
     }
 
-    void respond_masquerade(lsquic_stream_t* s, const std::string& status_code) {
+    bool respond_masquerade(lsquic_stream_t* s, const std::string& status_code) {
         PackedHttpHeaders packed;
         packed.add(":status", status_code);
         packed.add("content-length", "0");
         auto view = packed.view();
         if (lsquic_stream_send_headers(s, &view, 1) != 0) {
             lsquic_stream_close(s);
-            return;
+            return false;
         }
         lsquic_stream_flush(s);
         lsquic_stream_shutdown(s, 1);
+        return true;
     }
 
-    void respond_auth(lsquic_stream_t* s, ServerStreamCtx* sctx) {
+    bool respond_auth(lsquic_stream_t* s, ServerStreamCtx* sctx) {
         ServerConnCtx* cctx = sctx->conn_ctx;
         bool ok = false;
         if (cctx->authenticated) {
@@ -1955,8 +2093,7 @@ struct Hy2Inbound::Impl {
         }
 
         if (!ok) {
-            respond_masquerade(s, "404");
-            return;
+            return respond_masquerade(s, "404");
         }
 
         std::string pad = random_ascii_padding(256, 512);
@@ -1968,10 +2105,11 @@ struct Hy2Inbound::Impl {
         auto view = packed.view();
         if (lsquic_stream_send_headers(s, &view, 1) != 0) {
             lsquic_stream_close(s);
-            return;
+            return false;
         }
         lsquic_stream_flush(s);
         lsquic_stream_shutdown(s, 1);
+        return true;
     }
 
     void event_loop() {
@@ -2031,6 +2169,7 @@ Hy2Inbound::Hy2Inbound(std::string tag, Outbound& outbound, Stats& stats)
 
 Hy2Inbound::~Hy2Inbound() {
     impl_->stopping.store(true, std::memory_order_release);
+    impl_->dispatch_refs->mark_stopping();
     impl_->mailbox->wake();
     if (impl_->event_thread.joinable()) {
         impl_->event_thread.join();
@@ -2040,7 +2179,7 @@ Hy2Inbound::~Hy2Inbound() {
         lsquic_engine_destroy(impl_->engine);
         impl_->engine = nullptr;
     }
-    impl_->dispatch_refs->wait_tcp_drained();
+    impl_->dispatch_refs->wait_all_drained();
     if (impl_->fd >= 0) {
         ::close(impl_->fd);
         impl_->fd = -1;
@@ -2162,6 +2301,7 @@ bool Hy2Inbound::listen(const std::string& address, uint16_t port,
     settings.es_max_cfcw = 2 * 1024 * 1024;
     settings.es_max_sfcw = 512 * 1024;
     settings.es_ua = "kerlico/hy2";
+    apply_hy2_plpmtu_settings(settings, family, impl_->salamander.enabled());
 
     static const struct lsquic_stream_if kServerStreamIf = [] {
         struct lsquic_stream_if sif{};
@@ -2356,6 +2496,7 @@ public:
         settings.es_ping_period = 15;
         settings.es_ping_without_streams = 1;
         settings.es_ua = "kerlico/hy2";
+        apply_hy2_plpmtu_settings(settings, family_, salamander_.enabled());
 
         static const struct lsquic_stream_if kClientStreamIf = [] {
             struct lsquic_stream_if sif{};
@@ -2727,6 +2868,21 @@ private:
         }
 
         // Raw 0x401 TCP proxy stream:
+        if (sctx->resp_parsed && sctx->bridge) {
+            bool paused = false;
+            {
+                std::lock_guard<std::mutex> lock(sctx->bridge->mutex);
+                if (sctx->bridge->rx_pipe.size() >= kMaxStreamBacklog) {
+                    sctx->bridge->rx_paused = true;
+                    paused = true;
+                }
+            }
+            if (paused) {
+                lsquic_stream_wantread(s, 0);
+                return;
+            }
+        }
+
         uint8_t buf[64 * 1024];
         ssize_t n = lsquic_stream_read(s, buf, sizeof(buf));
         if (n < 0) {
@@ -2746,11 +2902,13 @@ private:
             if (sctx->bridge) {
                 bool saw_eof = false;
                 bool saw_err = false;
+                bool pause_read = false;
                 {
                     std::lock_guard<std::mutex> lock(sctx->bridge->mutex);
                     sctx->bridge->rx_pipe.push_back(buf, static_cast<size_t>(n));
                     for (int extra = 0;
-                         extra < 3 && static_cast<size_t>(n) == sizeof(buf);
+                         extra < 3 && static_cast<size_t>(n) == sizeof(buf) &&
+                         sctx->bridge->rx_pipe.size() < kMaxStreamBacklog;
                          ++extra) {
                         n = lsquic_stream_read(s, buf, sizeof(buf));
                         if (n > 0) {
@@ -2766,6 +2924,11 @@ private:
                             break;
                         }
                     }
+                    if (!saw_eof && !saw_err &&
+                        sctx->bridge->rx_pipe.size() >= kMaxStreamBacklog) {
+                        sctx->bridge->rx_paused = true;
+                        pause_read = true;
+                    }
                 }
                 sctx->bridge->rx_cv.notify_one();
                 if (saw_err) {
@@ -2775,6 +2938,8 @@ private:
                     lsquic_stream_wantread(s, 0);
                     lsquic_stream_shutdown(s, 0);
                     sctx->bridge->mark_remote_eof(false);
+                } else if (pause_read) {
+                    lsquic_stream_wantread(s, 0);
                 }
             }
             return;
@@ -2808,6 +2973,7 @@ private:
 
         sctx->resp_parsed = true;
         if (sctx->bridge) {
+            bool pause_initial = false;
             {
                 std::lock_guard<std::mutex> lock(sctx->bridge->mutex);
                 sctx->bridge->resp_ready = true;
@@ -2816,9 +2982,16 @@ private:
                     sctx->bridge->rx_pipe.push_back(
                         sctx->resp_buf.data() + consumed,
                         sctx->resp_buf.size() - consumed);
+                    if (sctx->bridge->rx_pipe.size() >= kMaxStreamBacklog) {
+                        sctx->bridge->rx_paused = true;
+                        pause_initial = true;
+                    }
                 }
             }
             sctx->bridge->rx_cv.notify_all();
+            if (pause_initial) {
+                lsquic_stream_wantread(s, 0);
+            }
         }
         sctx->resp_buf.clear();
         sctx->resp_buf.shrink_to_fit();
@@ -2874,44 +3047,8 @@ private:
             lsquic_conn_want_datagram_write(c, 0);
             return -1;
         }
-        while (self->dg_wire_frames_.empty() && !self->dg_pending_.empty()) {
-            PendingOutDatagram next = std::move(self->dg_pending_.front());
-            self->dg_pending_.pop_front();
-            uint16_t pid = self->next_packet_id_++;
-            if (self->next_packet_id_ == 0) self->next_packet_id_ = 1;
-            slice_hy2_udp_datagram(next.session_id, pid, next.address,
-                                   next.payload.data(), next.payload.size(), sz,
-                                   self->dg_wire_frames_);
-        }
-        if (self->dg_wire_frames_.empty()) {
-            lsquic_conn_want_datagram_write(c, 0);
-            return -1;
-        }
-        if (self->dg_wire_frames_.front().size() > sz) {
-            if (self->dg_wire_frames_.front().size() > 1150) {
-                self->dg_wire_frames_.pop_front();
-            } else {
-                lsquic_conn_set_min_datagram_size(c, self->dg_wire_frames_.front().size());
-                lsquic_conn_want_datagram_write(c, 1);
-            }
-            if (self->dg_wire_frames_.empty() && self->dg_pending_.empty()) {
-                lsquic_conn_set_min_datagram_size(c, 0);
-                lsquic_conn_want_datagram_write(c, 0);
-            }
-            return -1;
-        }
-        const auto& frame = self->dg_wire_frames_.front();
-        size_t flen = frame.size();
-        std::memcpy(buf, frame.data(), flen);
-        self->dg_wire_frames_.pop_front();
-        lsquic_conn_set_min_datagram_size(
-            c, self->dg_wire_frames_.empty() ? 0 : self->dg_wire_frames_.front().size());
-        if (!self->dg_wire_frames_.empty() || !self->dg_pending_.empty()) {
-            lsquic_conn_want_datagram_write(c, 1);
-        } else {
-            lsquic_conn_want_datagram_write(c, 0);
-        }
-        return static_cast<ssize_t>(flen);
+        return hy2_write_next_datagram(c, buf, sz, self->dg_pending_,
+                                       self->dg_wire_frames_, self->next_packet_id_);
     }
 
     void event_loop() {
@@ -3014,6 +3151,10 @@ public:
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         return bridge_->blocking_read(buffer, capacity);
+    }
+
+    int64_t read_sniff(uint8_t* buffer, size_t capacity, int timeout_ms) override {
+        return bridge_->blocking_read_sniff(buffer, capacity, timeout_ms);
     }
 
     size_t write(const uint8_t* data, size_t length) override {
@@ -3170,5 +3311,124 @@ LandFn make_hy2_landing(Hy2LandingConfig config) {
         return pool->dial(destination);
     };
 }
+
+namespace hy2_internal {
+
+void apply_hy2_plpmtu_settings(struct lsquic_engine_settings& settings, int family,
+                               bool salamander_enabled) {
+    if (!salamander_enabled) return;
+    // Subtract 8-byte Salamander salt so wire UDP datagrams stay within
+    // IPv6 1280B min MTU (1224 + 8 + 48 = 1280) and Ethernet 1500B MTU.
+    // Keep IPv4 base >= 1200B per RFC 9000 §14.1 (1200 + 8 + 28 = 1236).
+    if (family == AF_INET6) {
+        settings.es_base_plpmtu =
+            static_cast<uint16_t>(kHy2BasePlpmtuV6 - kSalamanderOverhead);
+        settings.es_max_plpmtu =
+            static_cast<uint16_t>(kHy2MaxPlpmtuV6 - kSalamanderOverhead);
+    } else {
+        settings.es_base_plpmtu = kHy2BasePlpmtuV4;
+        settings.es_max_plpmtu =
+            static_cast<uint16_t>(kHy2MaxPlpmtuV4 - kSalamanderOverhead);
+    }
+}
+
+ssize_t hy2_write_next_datagram(lsquic_conn_t* c, void* buf, size_t sz,
+                                std::deque<PendingOutDatagram>& dg_pending,
+                                std::deque<std::vector<uint8_t>>& dg_wire_frames,
+                                uint16_t& next_packet_id) {
+    while (dg_wire_frames.empty() && !dg_pending.empty()) {
+        const PendingOutDatagram& front = dg_pending.front();
+        const size_t hdr_len = 8 + varint_len(front.address.size()) + front.address.size();
+        const size_t min_chunk =
+            front.payload.empty() ? 0 : ((front.payload.size() + 254) / 255);
+        const size_t min_needed =
+            hdr_len + std::max<size_t>(min_chunk, front.payload.empty() ? 0 : 1);
+
+        // Permanently unsendable even at max Hy2 slice size (1100B): drop only this packet.
+        if (front.payload.size() > kMaxUdpPayload || min_needed > 1100) {
+            dg_pending.pop_front();
+            continue;
+        }
+
+        const size_t full_single = hdr_len + front.payload.size();
+        const size_t min_viable =
+            (full_single <= 128)
+                ? full_single
+                : std::max<size_t>(min_needed, std::min<size_t>(128, full_single));
+
+        if (sz < min_viable) {
+            if (c) {
+                if (lsquic_conn_set_min_datagram_size(c, min_viable) != 0) {
+                    // Exceeds peer's advertised max_datagram_frame_size: drop only this packet.
+                    dg_pending.pop_front();
+                    continue;
+                }
+                lsquic_conn_want_datagram_write(c, 1);
+            }
+            return -1;
+        }
+
+        uint16_t pid = next_packet_id;
+        if (slice_hy2_udp_datagram(front.session_id, pid, front.address,
+                                   front.payload.data(), front.payload.size(), sz,
+                                   dg_wire_frames)) {
+            ++next_packet_id;
+            if (next_packet_id == 0) next_packet_id = 1;
+            dg_pending.pop_front();
+        } else {
+            if (sz >= 1100) {
+                dg_pending.pop_front();
+                continue;
+            }
+            if (c) {
+                lsquic_conn_set_min_datagram_size(c, min_viable);
+                lsquic_conn_want_datagram_write(c, 1);
+            }
+            return -1;
+        }
+    }
+
+    if (dg_wire_frames.empty()) {
+        if (c) {
+            lsquic_conn_set_min_datagram_size(c, 0);
+            lsquic_conn_want_datagram_write(c, 0);
+        }
+        return -1;
+    }
+
+    if (dg_wire_frames.front().size() > sz) {
+        if (dg_wire_frames.front().size() > 1150) {
+            dg_wire_frames.pop_front();
+        } else if (c) {
+            if (lsquic_conn_set_min_datagram_size(c, dg_wire_frames.front().size()) != 0) {
+                dg_wire_frames.pop_front();
+            } else {
+                lsquic_conn_want_datagram_write(c, 1);
+            }
+        }
+        if (dg_wire_frames.empty() && dg_pending.empty() && c) {
+            lsquic_conn_set_min_datagram_size(c, 0);
+            lsquic_conn_want_datagram_write(c, 0);
+        }
+        return -1;
+    }
+
+    const auto& frame = dg_wire_frames.front();
+    size_t flen = frame.size();
+    std::memcpy(buf, frame.data(), flen);
+    dg_wire_frames.pop_front();
+    if (c) {
+        lsquic_conn_set_min_datagram_size(
+            c, dg_wire_frames.empty() ? 0 : dg_wire_frames.front().size());
+        if (!dg_wire_frames.empty() || !dg_pending.empty()) {
+            lsquic_conn_want_datagram_write(c, 1);
+        } else {
+            lsquic_conn_want_datagram_write(c, 0);
+        }
+    }
+    return static_cast<ssize_t>(flen);
+}
+
+}  // namespace hy2_internal
 
 }  // namespace kerlico

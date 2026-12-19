@@ -22,6 +22,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -65,5 +66,23 @@ struct Hy2LandingConfig {
 };
 
 LandFn make_hy2_landing(Hy2LandingConfig config);
+
+namespace hy2_internal {
+
+struct PendingOutDatagram {
+    uint32_t session_id{};
+    std::string address;
+    std::vector<uint8_t> payload;
+};
+
+void apply_hy2_plpmtu_settings(struct lsquic_engine_settings& settings, int family,
+                               bool salamander_enabled);
+
+ssize_t hy2_write_next_datagram(lsquic_conn_t* c, void* buf, size_t sz,
+                                std::deque<PendingOutDatagram>& dg_pending,
+                                std::deque<std::vector<uint8_t>>& dg_wire_frames,
+                                uint16_t& next_packet_id);
+
+}  // namespace hy2_internal
 
 }  // namespace kerlico
