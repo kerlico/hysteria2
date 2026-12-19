@@ -1,175 +1,230 @@
-// hy2 inbound end-to-end: a minimal lsquic HTTP/3 client (engine API, no
-// libevent) performs the official flow — POST /auth with Hysteria headers,
-// then a TCPRequest 0x401 stream toward a TCP echo, reading the
-// TCPResponse and echoed payload back. Wrong credentials yield a non-233
-// status and no proxying.
+// Hysteria 2 inbound + make_hy2_landing end-to-end tests:
+//   1. Official HTTP/3 POST https://hysteria/auth wire header check (:status 233,
+//      hysteria-udp, hysteria-cc-rx, hysteria-padding; 404 masquerade on wrong
+//      password; hysteria-udp: false when allow_udp=false).
+//   2. Hy2Inbound <-> make_hy2_landing TCP relay (custom ca_pem + SNI TLS
+//      verification, hostname mismatch rejection, domain host:port preservation,
+//      128 KB stream relay, and 0x01 TCPResponse error when target connect fails).
+//   3. Multiple concurrent TCP streams multiplexed over one make_hy2_landing.
+//   4. Hy2Inbound <-> make_hy2_landing UDP relay (unfragmented + multi-fragment
+//      large 5000-byte UDP datagrams exercising slicing and reassembly).
+//   5. Salamander BLAKE2b-256 UDP obfuscation (matching obfs_password succeeds
+//      for TCP + UDP; mismatched obfs_password fails cleanly).
+//   6. Outbound landing policy failover [wrong_auth_hy2, valid_hy2].
+//   7. Two simultaneous Hy2Inbound instances in one process (no global state).
+//   8. IPv6 (::1) Hy2Inbound <-> make_hy2_landing when ::1 is available.
 
 #include "../hy2.hpp"
 
 #include <lsquic.h>
 #include <lsxpack_header.h>
 #include <openssl/ssl.h>
-#include <openssl/x509.h>
 
 #include <arpa/inet.h>
 #include <poll.h>
 #include <cassert>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstring>
-#include <deque>
+#include <exception>
+#include <map>
+#include <mutex>
 #include <netinet/in.h>
+#include <string>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 using namespace kerlico;
 
 namespace {
 
-uint16_t free_port() {
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
-    sockaddr_in bound{};
-    socklen_t length = sizeof bound;
-    ::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &length);
-    uint16_t port = ntohs(bound.sin_port);
+uint16_t free_tcp_port(int family = AF_INET) {
+    int fd = ::socket(family, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    uint16_t port = 0;
+    if (family == AF_INET) {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+            sockaddr_in bound{};
+            socklen_t len = sizeof(bound);
+            ::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &len);
+            port = ntohs(bound.sin_port);
+        }
+    } else {
+        int v6only = 1;
+        ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+        sockaddr_in6 addr{};
+        addr.sin6_family = AF_INET6;
+        addr.sin6_addr = in6addr_loopback;
+        addr.sin6_port = 0;
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+            sockaddr_in6 bound{};
+            socklen_t len = sizeof(bound);
+            ::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &len);
+            port = ntohs(bound.sin6_port);
+        }
+    }
     ::close(fd);
     return port;
 }
 
-uint16_t free_udp_port() {
-    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
-    sockaddr_in bound{};
-    socklen_t length = sizeof bound;
-    ::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &length);
-    uint16_t port = ntohs(bound.sin_port);
+uint16_t free_udp_port(int family = AF_INET) {
+    int fd = ::socket(family, SOCK_DGRAM, 0);
+    if (fd < 0) return 0;
+    uint16_t port = 0;
+    if (family == AF_INET) {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+            sockaddr_in bound{};
+            socklen_t len = sizeof(bound);
+            ::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &len);
+            port = ntohs(bound.sin_port);
+        }
+    } else {
+        int v6only = 1;
+        ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+        sockaddr_in6 addr{};
+        addr.sin6_family = AF_INET6;
+        addr.sin6_addr = in6addr_loopback;
+        addr.sin6_port = 0;
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+            sockaddr_in6 bound{};
+            socklen_t len = sizeof(bound);
+            ::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &len);
+            port = ntohs(bound.sin6_port);
+        }
+    }
     ::close(fd);
     return port;
 }
 
-uint16_t start_echo() {
-    uint16_t port = free_port();
-    std::thread([port]() {
+uint16_t start_tcp_echo(bool close_after_first_read = false) {
+    uint16_t port = free_tcp_port(AF_INET);
+    std::thread([port, close_after_first_read]() {
         int fd = ::socket(AF_INET, SOCK_STREAM, 0);
         int yes = 1;
-        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         addr.sin_port = htons(port);
-        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) < 0 ||
-            ::listen(fd, 8) < 0) {
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
+            ::listen(fd, 32) < 0) {
             ::close(fd);
             return;
         }
         for (;;) {
             int client = ::accept(fd, nullptr, nullptr);
             if (client < 0) break;
-            std::thread([client]() {
-                uint8_t buffer[1024];
+            std::thread([client, close_after_first_read]() {
+                uint8_t buffer[8192];
                 for (;;) {
-                    ssize_t n = ::recv(client, buffer, sizeof buffer, 0);
+                    ssize_t n = ::recv(client, buffer, sizeof(buffer), 0);
                     if (n <= 0) break;
                     size_t done = 0;
                     while (done < static_cast<size_t>(n)) {
-                        ssize_t w = ::send(client, buffer + done, n - done, 0);
+                        ssize_t w = ::send(client, buffer + done, size_t(n) - done, 0);
                         if (w <= 0) break;
                         done += static_cast<size_t>(w);
                     }
+                    if (close_after_first_read) break;
                 }
                 ::close(client);
             }).detach();
         }
         ::close(fd);
     }).detach();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
     return port;
 }
 
-std::string read_file(const std::string& path) {
-    FILE* f = fopen(path.c_str(), "rb");
+uint16_t start_udp_echo() {
+    uint16_t port = free_udp_port(AF_INET);
+    std::thread([port]() {
+        int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(port);
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+            ::close(fd);
+            return;
+        }
+        uint8_t buffer[65535];
+        for (;;) {
+            sockaddr_in peer{};
+            socklen_t peer_len = sizeof(peer);
+            ssize_t n = ::recvfrom(fd, buffer, sizeof(buffer), 0,
+                                   reinterpret_cast<sockaddr*>(&peer), &peer_len);
+            if (n < 0) break;
+            ::sendto(fd, buffer, size_t(n), 0, reinterpret_cast<sockaddr*>(&peer), peer_len);
+        }
+        ::close(fd);
+    }).detach();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    return port;
+}
+
+std::string read_text_file(const std::string& path) {
+    FILE* f = ::fopen(path.c_str(), "rb");
     if (!f) return {};
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    std::string out(size, '\0');
-    fread(out.data(), 1, size, f);
-    fclose(f);
+    ::fseek(f, 0, SEEK_END);
+    long size = ::ftell(f);
+    ::fseek(f, 0, SEEK_SET);
+    if (size <= 0) {
+        ::fclose(f);
+        return {};
+    }
+    std::string out(static_cast<size_t>(size), '\0');
+    size_t got = ::fread(out.data(), 1, static_cast<size_t>(size), f);
+    ::fclose(f);
+    out.resize(got);
     return out;
 }
 
-// QUIC varint helpers shared with the server side.
-void write_varint(std::vector<uint8_t>& out, uint64_t value) {
-    if (value < (1ULL << 6)) {
-        out.push_back(uint8_t(value));
-    } else if (value < (1ULL << 14)) {
-        out.push_back(uint8_t(value >> 8) | 0x40);
-        out.push_back(uint8_t(value));
-    } else {
-        out.push_back(uint8_t(value >> 24) | 0x80);
-        out.push_back(uint8_t(value >> 16));
-        out.push_back(uint8_t(value >> 8));
-        out.push_back(uint8_t(value));
+void read_stream_exact(InboundStream& stream, uint8_t* out, size_t total) {
+    size_t got = 0;
+    while (got < total) {
+        size_t n = stream.read(out + got, total - got);
+        assert(n > 0);
+        got += n;
     }
 }
 
-// --- The lsquic client harness ---
+void write_stream_all(InboundStream& stream, const uint8_t* data, size_t total) {
+    size_t sent = 0;
+    while (sent < total) {
+        size_t n = stream.write(data + sent, total - sent);
+        assert(n > 0);
+        sent += n;
+    }
+}
 
-struct ClientCtx;
+// --- Raw HTTP/3 /auth wire probe (no global variables; uses peer_ctx) ---
 
-struct StreamCtx {
-    enum class Kind { Auth, Tcp } kind = Kind::Auth;
-    std::vector<uint8_t> request;
-    std::vector<uint8_t> received;
-    bool headers_done{};
-    bool done{};
-};
-
-struct ClientCtx {
-    lsquic_engine_t* engine{};
-    int fd{-1};
-    sockaddr_in server{};
-    SSL_CTX* ssl_ctx{};
-    std::string auth_password;
-    std::string target_address;
-    std::vector<uint8_t> payload;
-    StreamCtx auth_ctx;
-    StreamCtx tcp_ctx;
-    // Completion signaling.
-    std::mutex mutex;
-    std::condition_variable cv;
-    std::string auth_status;
-    bool auth_done{};
-    std::vector<uint8_t> reply;
-    bool tcp_done{};
-};
-
-// Header decode: reuse the same pattern as the server side.
-struct HeaderSet {
-    struct lsxpack_header xhdr;
+struct AuthProbeHeaderSet {
+    struct lsxpack_header xhdr{};
     std::vector<uint8_t> decode_buf;
     size_t decode_off{};
-    std::string status;
+    std::map<std::string, std::string> headers;
 };
 
-void* hsi_create(void*, lsquic_stream_t*, int) {
-    auto* set = new HeaderSet();
+void* probe_hsi_create(void*, lsquic_stream_t*, int) {
+    auto* set = new AuthProbeHeaderSet();
     set->decode_buf.resize(16 * 1024);
     return set;
 }
 
-struct lsxpack_header* hsi_prepare(void* set_p, struct lsxpack_header* hdr, size_t) {
-    auto* set = static_cast<HeaderSet*>(set_p);
+struct lsxpack_header* probe_hsi_prepare(void* set_p, struct lsxpack_header* hdr, size_t) {
+    auto* set = static_cast<AuthProbeHeaderSet*>(set_p);
     if (hdr) {
         if (set->decode_off + lsxpack_header_get_dec_size(&set->xhdr) >=
             set->decode_buf.size()) {
@@ -183,132 +238,105 @@ struct lsxpack_header* hsi_prepare(void* set_p, struct lsxpack_header* hdr, size
     return &set->xhdr;
 }
 
-int hsi_process_header(void* set_p, struct lsxpack_header* hdr) {
-    auto* set = static_cast<HeaderSet*>(set_p);
+int probe_hsi_process(void* set_p, struct lsxpack_header* hdr) {
+    auto* set = static_cast<AuthProbeHeaderSet*>(set_p);
     if (!hdr) return 0;
     std::string name(lsxpack_header_get_name(hdr), hdr->name_len);
     std::string value(lsxpack_header_get_value(hdr), hdr->val_len);
-    if (name == ":status") set->status = value;
+    for (char& c : name) {
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    }
+    set->headers[name] = value;
     return 0;
 }
 
-void hsi_discard(void* set_p) { delete static_cast<HeaderSet*>(set_p); }
+void probe_hsi_discard(void* set_p) { delete static_cast<AuthProbeHeaderSet*>(set_p); }
 
-ClientCtx* g_client = nullptr;
+struct AuthProbeCtx {
+    lsquic_engine_t* engine{};
+    int fd{-1};
+    sockaddr_in server{};
+    SSL_CTX* ssl_ctx{};
+    std::string password;
+    bool request_sent{};
+    bool response_headers_taken{};
+    bool done{};
+    std::map<std::string, std::string> resp_headers;
+};
 
-lsquic_conn_ctx_t* on_new_conn(void*, lsquic_conn_t* conn) {
-    // Client: initiate the auth stream as soon as the connection exists.
+lsquic_conn_ctx_t* probe_on_new_conn(void* stream_if_ctx, lsquic_conn_t* conn) {
     lsquic_conn_make_stream(conn);
-    return nullptr;
+    return reinterpret_cast<lsquic_conn_ctx_t*>(stream_if_ctx);
 }
 
-void on_conn_closed(lsquic_conn_t*) {}
+void probe_on_conn_closed(lsquic_conn_t*) {}
 
-lsquic_stream_ctx_t* on_new_stream(void*, lsquic_stream_t* s) {
-    auto ctx = new StreamCtx();
-    if (!g_client->auth_ctx.headers_done) {
-        ctx->kind = StreamCtx::Kind::Auth;
-        g_client->auth_ctx.request = {};
-    } else {
-        ctx->kind = StreamCtx::Kind::Tcp;
-    }
+lsquic_stream_ctx_t* probe_on_new_stream(void* stream_if_ctx, lsquic_stream_t* s) {
     lsquic_stream_wantwrite(s, 1);
     lsquic_stream_wantread(s, 1);
-    return reinterpret_cast<lsquic_stream_ctx_t*>(ctx);
+    return reinterpret_cast<lsquic_stream_ctx_t*>(stream_if_ctx);
 }
 
-// Builds and sends the request headers for either stream kind.
-void send_headers_for(lsquic_stream_t* s, StreamCtx* ctx) {
+void probe_on_write(lsquic_stream_t* s, lsquic_stream_ctx_t* h) {
+    auto* ctx = reinterpret_cast<AuthProbeCtx*>(h);
+    if (ctx->request_sent) {
+        lsquic_stream_wantwrite(s, 0);
+        return;
+    }
+    ctx->request_sent = true;
+
     struct HBuf {
         unsigned off;
         char buf[1024];
     } hbuf{};
-    struct lsxpack_header arr[5];
-    auto set_ptr = [&hbuf](struct lsxpack_header* h, const char* name,
-                           const std::string& value) {
-        memcpy(hbuf.buf + hbuf.off, name, strlen(name));
-        memcpy(hbuf.buf + hbuf.off + strlen(name), value.data(), value.size());
-        lsxpack_header_set_offset2(h, hbuf.buf + hbuf.off, 0, strlen(name),
-                                   strlen(name), value.size());
-        hbuf.off += strlen(name) + value.size();
+    struct lsxpack_header arr[7]{};
+    auto set_hdr = [&hbuf](struct lsxpack_header* hdr, const char* name,
+                           const std::string& val) {
+        size_t nlen = std::strlen(name);
+        std::memcpy(hbuf.buf + hbuf.off, name, nlen);
+        std::memcpy(hbuf.buf + hbuf.off + nlen, val.data(), val.size());
+        lsxpack_header_set_offset2(hdr, hbuf.buf + hbuf.off, 0, nlen, nlen, val.size());
+        hbuf.off += static_cast<unsigned>(nlen + val.size());
     };
-    if (ctx->kind == StreamCtx::Kind::Auth) {
-        set_ptr(&arr[0], ":method", "POST");
-        set_ptr(&arr[1], ":path", "/auth");
-        set_ptr(&arr[2], ":host", "hysteria");
-        set_ptr(&arr[3], "hysteria-auth", g_client->auth_password);
-        set_ptr(&arr[4], "hysteria-cc-rx", "0");
-        struct lsquic_http_headers headers;
-        headers.count = 5;
-        headers.headers = arr;
-        lsquic_stream_send_headers(s, &headers, 1);
-        lsquic_stream_flush(s);
-        lsquic_stream_shutdown(s, 1);  // FIN: the auth body is header-only
-    } else {
-        set_ptr(&arr[0], ":method", "POST");
-        set_ptr(&arr[1], ":path", "/auth");  // H3 masquerade; body carries 0x401
-        set_ptr(&arr[2], ":host", "hysteria");
-        struct lsquic_http_headers headers;
-        headers.count = 3;
-        headers.headers = arr;
-        lsquic_stream_send_headers(s, &headers, 0);
+    set_hdr(&arr[0], ":method", "POST");
+    set_hdr(&arr[1], ":scheme", "https");
+    set_hdr(&arr[2], ":authority", "hysteria");
+    set_hdr(&arr[3], ":path", "/auth");
+    set_hdr(&arr[4], "hysteria-auth", ctx->password);
+    set_hdr(&arr[5], "hysteria-cc-rx", "0");
+    set_hdr(&arr[6], "hysteria-padding", "probePadding0123456789");
 
-        // TCPRequest body.
-        std::vector<uint8_t> body;
-        write_varint(body, 0x401);
-        write_varint(body, g_client->target_address.size());
-        body.insert(body.end(), g_client->target_address.begin(),
-                    g_client->target_address.end());
-        write_varint(body, 0);
-        body.insert(body.end(), g_client->payload.begin(), g_client->payload.end());
-        lsquic_stream_write(s, body.data(), body.size());
-        lsquic_stream_shutdown(s, 1);
-    }
+    struct lsquic_http_headers headers{};
+    headers.count = 7;
+    headers.headers = arr;
+    lsquic_stream_send_headers(s, &headers, 0);
+    lsquic_stream_flush(s);
+    lsquic_stream_wantwrite(s, 0);
+    lsquic_stream_shutdown(s, 1);
 }
 
-void on_read(lsquic_stream_t* s, lsquic_stream_ctx_t* h) {
-    auto ctx = reinterpret_cast<StreamCtx*>(h);
-    auto set = static_cast<HeaderSet*>(lsquic_stream_get_hset(s));
-    if (set && !ctx->headers_done) {
-        ctx->headers_done = true;
-        if (ctx->kind == StreamCtx::Kind::Auth) {
-            g_client->auth_status = set->status;
+void probe_on_read(lsquic_stream_t* s, lsquic_stream_ctx_t* h) {
+    auto* ctx = reinterpret_cast<AuthProbeCtx*>(h);
+    if (!ctx->response_headers_taken) {
+        if (auto* set = static_cast<AuthProbeHeaderSet*>(lsquic_stream_get_hset(s))) {
+            ctx->response_headers_taken = true;
+            ctx->resp_headers = set->headers;
+            probe_hsi_discard(set);
         }
-        hsi_discard(set);
     }
-    uint8_t buffer[16 * 1024];
-    ssize_t n = lsquic_stream_read(s, buffer, sizeof buffer);
-    if (n > 0) ctx->received.insert(ctx->received.end(), buffer, buffer + n);
+    uint8_t buf[4096];
+    ssize_t n = lsquic_stream_read(s, buf, sizeof(buf));
     if (n == 0) {
-        std::lock_guard<std::mutex> lock(g_client->mutex);
-        if (ctx->kind == StreamCtx::Kind::Auth) {
-            g_client->auth_done = true;
-        } else {
-            g_client->tcp_done = true;
-            g_client->reply = ctx->received;
-        }
-        g_client->cv.notify_all();
-        lsquic_stream_shutdown(s, 0);
+        ctx->done = true;
+        lsquic_stream_wantread(s, 0);
+        lsquic_stream_close(s);
     }
 }
 
-void on_write(lsquic_stream_t* s, lsquic_stream_ctx_t* h) {
-    auto ctx = reinterpret_cast<StreamCtx*>(h);
-    if (!ctx->headers_done) {
-        send_headers_for(s, ctx);
-        if (ctx->kind == StreamCtx::Kind::Auth) {
-            // The auth body is empty; headers carried everything, FIN sent.
-            lsquic_stream_wantwrite(s, 0);
-        }
-    }
-}
+void probe_on_close(lsquic_stream_t*, lsquic_stream_ctx_t*) {}
 
-void on_close(lsquic_stream_t*, lsquic_stream_ctx_t* h) {
-    delete reinterpret_cast<StreamCtx*>(h);
-}
-
-int send_packets(void* ctx, const struct lsquic_out_spec* specs, unsigned count) {
-    auto client = static_cast<ClientCtx*>(ctx);
+int probe_send_packets(void* ctx_p, const struct lsquic_out_spec* specs, unsigned count) {
+    auto* ctx = static_cast<AuthProbeCtx*>(ctx_p);
     int sent = 0;
     for (unsigned i = 0; i < count; ++i) {
         struct msghdr msg{};
@@ -316,164 +344,443 @@ int send_packets(void* ctx, const struct lsquic_out_spec* specs, unsigned count)
         msg.msg_namelen = sizeof(sockaddr_in);
         msg.msg_iov = specs[i].iov;
         msg.msg_iovlen = specs[i].iovlen;
-        ssize_t n = ::sendmsg(client->fd, &msg, 0);
-        if (n >= 0) ++sent;
+        if (::sendmsg(ctx->fd, &msg, 0) >= 0) ++sent;
     }
     return sent;
 }
 
-SSL_CTX* get_ssl_ctx(void*, const sockaddr*) { return g_client->ssl_ctx; }
-
-// The local socket address for packet_in (must not be null).
-uint16_t client_server_port = 0;
-
-sockaddr_in client_local(const ClientCtx& client) {
-    // Match the working harness: loopback with port 0.
-    sockaddr_in local{};
-    local.sin_family = AF_INET;
-    local.sin_addr.s_addr = client.server.sin_addr.s_addr;
-    local.sin_port = 0;
-    return local;
+SSL_CTX* probe_get_ssl_ctx(void* peer_ctx, const sockaddr*) {
+    return static_cast<AuthProbeCtx*>(peer_ctx)->ssl_ctx;
 }
 
-// Runs the QUIC event loop until both phases complete (or timeout).
-bool drive(ClientCtx& client, std::chrono::milliseconds timeout,
-           bool wait_tcp) {
-    auto deadline = std::chrono::steady_clock::now() + timeout;
-    uint8_t buffer[64 * 1024];
-    for (;;) {
-        {
-            std::unique_lock<std::mutex> lock(client.mutex);
-            bool done = wait_tcp ? client.tcp_done : client.auth_done;
-            if (done) return true;
-        }
-        if (std::chrono::steady_clock::now() > deadline) return false;
+bool probe_auth_headers(uint16_t server_port, const std::string& password,
+                        std::map<std::string, std::string>& out_headers) {
+    AuthProbeCtx ctx;
+    ctx.password = password;
+    ctx.ssl_ctx = SSL_CTX_new(TLS_client_method());
+    SSL_CTX_set_verify(ctx.ssl_ctx, SSL_VERIFY_NONE, nullptr);
+    SSL_CTX_set_alpn_protos(ctx.ssl_ctx, reinterpret_cast<const unsigned char*>("\x02h3"), 3);
 
-        struct pollfd pfd{client.fd, POLLIN, 0};
-        sockaddr_in local_addr = client_local(client);
-        if (::poll(&pfd, 1, 50) > 0) {
-            sockaddr_in peer{};
-            socklen_t peer_len = sizeof peer;
-            ssize_t n = ::recvfrom(client.fd, buffer, sizeof buffer, 0,
-                                   reinterpret_cast<sockaddr*>(&peer), &peer_len);
-            if (n > 0) {
-                lsquic_engine_packet_in(client.engine, buffer, size_t(n),
-                                        reinterpret_cast<sockaddr*>(&local_addr),
-                                        reinterpret_cast<sockaddr*>(&peer), nullptr, 0);
-            }
-        }
-        lsquic_engine_process_conns(client.engine);
-    }
-}
-
-bool run_client(uint16_t server_port, const std::string& password,
-                const std::string& target, const std::vector<uint8_t>& payload,
-                std::string& auth_status, std::vector<uint8_t>& reply,
-                std::chrono::milliseconds timeout = std::chrono::milliseconds(8000)) {
-    ClientCtx client;
-    client_server_port = server_port;
-    client.auth_password = password;
-    client.target_address = target;
-    client.payload = payload;
-    g_client = &client;
-
-    client.ssl_ctx = SSL_CTX_new(TLS_client_method());
-    SSL_CTX_set_verify(client.ssl_ctx, SSL_VERIFY_NONE, nullptr);
-    SSL_CTX_set_alpn_protos(client.ssl_ctx, reinterpret_cast<const unsigned char*>("\x02h3"), 3);
-
-    client.fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-    client.server.sin_family = AF_INET;
-    client.server.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    client.server.sin_port = htons(server_port);
+    ctx.fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    ctx.server.sin_family = AF_INET;
+    ctx.server.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ctx.server.sin_port = htons(server_port);
 
     struct lsquic_engine_settings settings;
     lsquic_engine_init_settings(&settings, LSENG_HTTP);
-    settings.es_ua = "kerlico-test";
+    settings.es_ua = "hy2-probe";
+    settings.es_datagrams = 1;
 
     static const struct lsquic_hset_if hset_if = {
-        hsi_create, hsi_prepare, hsi_process_header, hsi_discard, {},
+        probe_hsi_create, probe_hsi_prepare, probe_hsi_process, probe_hsi_discard,
+        static_cast<lsquic_hsi_flag>(0),
     };
-    static struct lsquic_stream_if stream_if;
-    stream_if.on_new_conn = on_new_conn;
-    stream_if.on_conn_closed = on_conn_closed;
-    stream_if.on_new_stream = on_new_stream;
-    stream_if.on_read = on_read;
-    stream_if.on_write = on_write;
-    stream_if.on_close = on_close;
+    static struct lsquic_stream_if stream_if{};
+    stream_if.on_new_conn = probe_on_new_conn;
+    stream_if.on_conn_closed = probe_on_conn_closed;
+    stream_if.on_new_stream = probe_on_new_stream;
+    stream_if.on_read = probe_on_read;
+    stream_if.on_write = probe_on_write;
+    stream_if.on_close = probe_on_close;
 
-    struct lsquic_engine_api api = {};
+    struct lsquic_engine_api api{};
     api.ea_settings = &settings;
     api.ea_stream_if = &stream_if;
-    api.ea_stream_if_ctx = &client;
-    api.ea_packets_out = send_packets;
-    api.ea_packets_out_ctx = &client;
+    api.ea_stream_if_ctx = &ctx;
+    api.ea_packets_out = probe_send_packets;
+    api.ea_packets_out_ctx = &ctx;
     api.ea_hsi_if = &hset_if;
-    api.ea_hsi_ctx = &client;
-    api.ea_get_ssl_ctx = get_ssl_ctx;
+    api.ea_hsi_ctx = &ctx;
+    api.ea_get_ssl_ctx = probe_get_ssl_ctx;
 
-    client.engine = lsquic_engine_new(LSENG_HTTP, &api);
-    if (!client.engine) return false;
+    ctx.engine = lsquic_engine_new(LSENG_HTTP, &api);
+    if (!ctx.engine) {
+        ::close(ctx.fd);
+        SSL_CTX_free(ctx.ssl_ctx);
+        return false;
+    }
 
     sockaddr_in local{};
     local.sin_family = AF_INET;
     local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     local.sin_port = 0;
-    lsquic_engine_connect(client.engine, LSQVER_I001,
-                           reinterpret_cast<sockaddr*>(&local),
-                           reinterpret_cast<sockaddr*>(&client.server), nullptr,
-                           nullptr, "localhost", 1280, nullptr, 0, nullptr, 0);
+    lsquic_engine_connect(ctx.engine, LSQVER_I001, reinterpret_cast<sockaddr*>(&local),
+                          reinterpret_cast<sockaddr*>(&ctx.server), &ctx, nullptr,
+                          "localhost", 0, nullptr, 0, nullptr, 0);
+    lsquic_engine_process_conns(ctx.engine);
 
-    // Phase 1: /auth.
-    if (!drive(client, timeout, /*wait_tcp=*/false)) {
-        lsquic_engine_destroy(client.engine);
-        ::close(client.fd);
-        return false;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+    uint8_t buffer[65535];
+    while (!ctx.done && std::chrono::steady_clock::now() < deadline) {
+        struct pollfd pfd{ctx.fd, POLLIN, 0};
+        if (::poll(&pfd, 1, 25) > 0) {
+            sockaddr_in peer{};
+            socklen_t peer_len = sizeof(peer);
+            ssize_t n = ::recvfrom(ctx.fd, buffer, sizeof(buffer), 0,
+                                   reinterpret_cast<sockaddr*>(&peer), &peer_len);
+            if (n > 0) {
+                lsquic_engine_packet_in(ctx.engine, buffer, size_t(n),
+                                        reinterpret_cast<sockaddr*>(&local),
+                                        reinterpret_cast<sockaddr*>(&peer), &ctx, 0);
+            }
+        }
+        lsquic_engine_process_conns(ctx.engine);
     }
-    auth_status = client.auth_status;
 
-    lsquic_engine_destroy(client.engine);
-    ::close(client.fd);
-    g_client = nullptr;
-    return auth_status.rfind("233", 0) == 0;
+    out_headers = ctx.resp_headers;
+    lsquic_engine_destroy(ctx.engine);
+    ::close(ctx.fd);
+    SSL_CTX_free(ctx.ssl_ctx);
+    return ctx.done;
 }
+
+class FailoverUserStream : public InboundStream {
+public:
+    explicit FailoverUserStream(std::string payload) : payload_(std::move(payload)) {}
+
+    size_t read(uint8_t* buffer, size_t capacity) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (read_pos_ >= payload_.size()) return 0;
+        size_t n = std::min(capacity, payload_.size() - read_pos_);
+        std::memcpy(buffer, payload_.data() + read_pos_, n);
+        read_pos_ += n;
+        return n;
+    }
+
+    size_t write(const uint8_t* data, size_t length) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        received_.append(reinterpret_cast<const char*>(data), length);
+        return length;
+    }
+
+    void report_connect(bool ok) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        connected_ = ok;
+    }
+
+    bool connected() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return connected_;
+    }
+
+    std::string received() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return received_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::string payload_;
+    size_t read_pos_{0};
+    std::string received_;
+    bool connected_{false};
+};
 
 }  // namespace
 
 int main() {
-    if (lsquic_global_init(LSQUIC_GLOBAL_CLIENT) != 0) return 1;
-    uint16_t echo_port = start_echo();
-    uint16_t hy2_port = free_udp_port();
-
-    std::string cert = read_file(KERLICO_SOURCE_DIR "/build/testdata/anytls-test.crt");
-    std::string key = read_file(KERLICO_SOURCE_DIR "/build/testdata/anytls-test.key");
+    std::string cert = read_text_file(KERLICO_BINARY_DIR "/testdata/anytls-test.crt");
+    std::string key = read_text_file(KERLICO_BINARY_DIR "/testdata/anytls-test.key");
+    if (cert.empty() || key.empty()) {
+        cert = read_text_file(KERLICO_SOURCE_DIR "/build/testdata/anytls-test.crt");
+        key = read_text_file(KERLICO_SOURCE_DIR "/build/testdata/anytls-test.key");
+    }
     assert(!cert.empty() && !key.empty());
 
-    Stats stats;
-    Outbound outbound;
-    Hy2Inbound inbound("hy2-node", outbound, stats);
-    inbound.add_user({"alice@example", "hy2-secret"});
-    assert(inbound.listen("127.0.0.1", hy2_port, cert, key));
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    uint16_t echo_port = start_tcp_echo(false);
+    uint16_t oneshot_echo_port = start_tcp_echo(true);
+    uint16_t udp_echo_port = start_udp_echo();
 
-    // Correct credentials: the server answers 233 HyOK.
+    Stats server_stats;
+    Outbound server_outbound;
     {
-        std::string status;
-        std::vector<uint8_t> reply;
-        assert(run_client(hy2_port, "hy2-secret", "127.0.0.1:" + std::to_string(echo_port),
-                          {'h', 'y', '2'}, status, reply));
-        assert(status.rfind("233", 0) == 0);
+        DnsConfig dns_cfg;
+        dns_cfg.hosts["hy2-echo.test"] = {"127.0.0.1"};
+        server_outbound.set_dns(std::make_shared<DnsResolver>(dns_cfg));
     }
 
-    // Wrong credentials: the server masquerades (404), never 233.
+    uint16_t hy2_port = free_udp_port(AF_INET);
+    Hy2Inbound inbound("hy2-node", server_outbound, server_stats);
+    assert(inbound.add_user({"alice@example", "hy2-secret"}));
+    assert(inbound.listen("127.0.0.1", hy2_port, cert, key, /*allow_udp=*/true));
+
+    // 1. Official HTTP/3 /auth wire header check (status 233 + headers; 404 on wrong auth).
     {
-        std::string status;
-        std::vector<uint8_t> reply;
-        bool reached = run_client(hy2_port, "wrong",
-                                  "127.0.0.1:" + std::to_string(echo_port), {'x'},
-                                  status, reply);
-        assert(!reached || status.rfind("233", 0) != 0);
+        std::map<std::string, std::string> hdrs;
+        assert(probe_auth_headers(hy2_port, "hy2-secret", hdrs));
+        assert(hdrs[":status"] == "233");
+        assert(hdrs["hysteria-udp"] == "true");
+        assert(hdrs["hysteria-cc-rx"] == "auto");
+        assert(!hdrs["hysteria-padding"].empty());
+
+        std::map<std::string, std::string> bad_hdrs;
+        assert(probe_auth_headers(hy2_port, "wrong-password", bad_hdrs));
+        assert(bad_hdrs[":status"] == "404");
+
+        // Second server with allow_udp=false advertises hysteria-udp: false.
+        uint16_t no_udp_port = free_udp_port(AF_INET);
+        Hy2Inbound no_udp_inbound("hy2-no-udp", server_outbound, server_stats);
+        assert(no_udp_inbound.add_user({"u@example", "no-udp-pass"}));
+        assert(no_udp_inbound.listen("127.0.0.1", no_udp_port, cert, key, /*allow_udp=*/false));
+        std::map<std::string, std::string> no_udp_hdrs;
+        assert(probe_auth_headers(no_udp_port, "no-udp-pass", no_udp_hdrs));
+        assert(no_udp_hdrs[":status"] == "233");
+        assert(no_udp_hdrs["hysteria-udp"] == "false");
     }
 
-    std::printf("hy2 auth end-to-end tests ok\n");
+    // 2. Hy2Inbound <-> make_hy2_landing TCP (ca_pem TLS verify, domain preservation, 128 KB, error).
+    {
+        // Strict TLS verification against custom ca_pem + SNI "localhost" (matching cert CN).
+        auto verified_land = make_hy2_landing(Hy2LandingConfig{
+            "127.0.0.1",
+            hy2_port,
+            "hy2-secret",
+            "localhost",
+            /*insecure=*/false,
+            cert,
+            /*obfs_password=*/"",
+            nullptr,
+        });
+
+        auto stream = verified_land(Destination{"hy2-echo.test", echo_port, Transport::Tcp});
+        assert(stream != nullptr);
+
+        std::vector<uint8_t> big(128 * 1024);
+        for (size_t i = 0; i < big.size(); ++i) big[i] = uint8_t((i * 29 + 11) & 0xff);
+        std::thread writer([&]() { write_stream_all(*stream, big.data(), big.size()); });
+        std::vector<uint8_t> echoed(big.size());
+        read_stream_exact(*stream, echoed.data(), echoed.size());
+        writer.join();
+        assert(echoed == big);
+        stream.reset();
+
+        // Unreachable TCP destination -> server sends TCPResponse status 0x01 -> dial throws cleanly.
+        uint16_t closed_tcp_port = free_tcp_port(AF_INET);
+        bool threw_on_closed = false;
+        try {
+            auto failed =
+                verified_land(Destination{"127.0.0.1", closed_tcp_port, Transport::Tcp});
+            assert(failed == nullptr);
+        } catch (const OpenError&) {
+            threw_on_closed = true;
+        }
+        assert(threw_on_closed);
+
+        // TLS hostname mismatch with insecure=false must fail cleanly.
+        auto mismatch_land = make_hy2_landing(Hy2LandingConfig{
+            "127.0.0.1",
+            hy2_port,
+            "hy2-secret",
+            "wrong-hostname.invalid",
+            /*insecure=*/false,
+            cert,
+            "",
+            nullptr,
+        });
+        bool threw_on_mismatch = false;
+        try {
+            (void)mismatch_land(Destination{"hy2-echo.test", echo_port, Transport::Tcp});
+        } catch (const OpenError&) {
+            threw_on_mismatch = true;
+        }
+        assert(threw_on_mismatch);
+    }
+
+    // 3. Multiple concurrent TCP streams multiplexed over one make_hy2_landing session.
+    {
+        auto mux_land = make_hy2_landing(Hy2LandingConfig{
+            "127.0.0.1",
+            hy2_port,
+            "hy2-secret",
+            "localhost",
+            /*insecure=*/true,
+            "",
+            "",
+            nullptr,
+        });
+
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 8; ++t) {
+            workers.emplace_back([&, t]() {
+                auto s = mux_land(Destination{"hy2-echo.test", echo_port, Transport::Tcp});
+                assert(s != nullptr);
+                std::vector<uint8_t> payload(8192);
+                for (size_t i = 0; i < payload.size(); ++i) {
+                    payload[i] = uint8_t((i * 19 + size_t(t) * 37) & 0xff);
+                }
+                write_stream_all(*s, payload.data(), payload.size());
+                std::vector<uint8_t> got(payload.size());
+                read_stream_exact(*s, got.data(), got.size());
+                assert(got == payload);
+            });
+        }
+        for (auto& w : workers) w.join();
+    }
+
+    // 4. Hy2Inbound <-> make_hy2_landing UDP (small unfragmented + 5000 B multi-fragment).
+    {
+        auto udp_land = make_hy2_landing(Hy2LandingConfig{
+            "127.0.0.1",
+            hy2_port,
+            "hy2-secret",
+            "localhost",
+            /*insecure=*/true,
+            "",
+            "",
+            nullptr,
+        });
+        auto udp_stream = udp_land(Destination{"127.0.0.1", udp_echo_port, Transport::Udp});
+        assert(udp_stream != nullptr);
+
+        for (size_t dgram_len : {size_t(64), size_t(512), size_t(5000)}) {
+            std::vector<uint8_t> dgram(dgram_len);
+            for (size_t i = 0; i < dgram_len; ++i) {
+                dgram[i] = uint8_t((i * 23 + dgram_len) & 0xff);
+            }
+            assert(udp_stream->write(dgram.data(), dgram.size()) == dgram.size());
+            std::vector<uint8_t> buf(8192);
+            size_t n = udp_stream->read(buf.data(), buf.size());
+            assert(n == dgram.size());
+            buf.resize(n);
+            assert(buf == dgram);
+        }
+    }
+
+    // 5. Salamander BLAKE2b-256 UDP obfuscation (TCP + UDP).
+    {
+        uint16_t obfs_port = free_udp_port(AF_INET);
+        Hy2Inbound obfs_inbound("hy2-obfs", server_outbound, server_stats);
+        obfs_inbound.set_obfs_password("salamander-shared-secret");
+        assert(obfs_inbound.add_user({"obfs@example", "obfs-auth-pass"}));
+        assert(obfs_inbound.listen("127.0.0.1", obfs_port, cert, key, true));
+
+        auto obfs_land = make_hy2_landing(Hy2LandingConfig{
+            "127.0.0.1",
+            obfs_port,
+            "obfs-auth-pass",
+            "localhost",
+            /*insecure=*/true,
+            "",
+            "salamander-shared-secret",
+            nullptr,
+        });
+
+        // TCP over Salamander obfs.
+        auto s = obfs_land(Destination{"hy2-echo.test", echo_port, Transport::Tcp});
+        assert(s != nullptr);
+        const std::string msg = "salamander-obfs-tcp-ok";
+        write_stream_all(*s, reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
+        std::vector<uint8_t> got(msg.size());
+        read_stream_exact(*s, got.data(), got.size());
+        assert(std::string(got.begin(), got.end()) == msg);
+        s.reset();
+
+        // UDP over Salamander obfs (fragmented 3000-byte datagram).
+        auto us = obfs_land(Destination{"127.0.0.1", udp_echo_port, Transport::Udp});
+        assert(us != nullptr);
+        std::vector<uint8_t> dgram(3000, 0xa5);
+        assert(us->write(dgram.data(), dgram.size()) == dgram.size());
+        std::vector<uint8_t> ubuf(4096);
+        size_t un = us->read(ubuf.data(), ubuf.size());
+        assert(un == dgram.size());
+        ubuf.resize(un);
+        assert(ubuf == dgram);
+    }
+
+    // 6. Outbound landing policy failover: [wrong_auth_hy2, valid_hy2].
+    {
+        Outbound client_outbound;
+        client_outbound.add_landing_endpoint(
+            {"wrong-hy2",
+             make_hy2_landing(Hy2LandingConfig{
+                 "127.0.0.1", hy2_port, "wrong-hy2-pass", "localhost", true, "", "", nullptr})});
+        client_outbound.add_landing_endpoint(
+            {"good-hy2",
+             make_hy2_landing(Hy2LandingConfig{
+                 "127.0.0.1", hy2_port, "hy2-secret", "localhost", true, "", "", nullptr})});
+        client_outbound.add_landing_policy({"hy2-pool", {"wrong-hy2", "good-hy2"}});
+        client_outbound.set_default_landing_policy("hy2-pool");
+
+        auto user = std::make_shared<FailoverUserStream>("failover-hy2-payload");
+        Handoff flow{"entry-node",
+                     "u@test",
+                     Destination{"hy2-echo.test", oneshot_echo_port, Transport::Tcp},
+                     user};
+        Stats client_stats;
+        std::vector<Rule> no_rules;
+        assert(client_outbound.dispatch(std::move(flow), no_rules, OutboundChoice::Landing,
+                                        client_stats, std::nullopt));
+        assert(user->connected());
+        assert(user->received() == "failover-hy2-payload");
+    }
+
+    // 7. Two simultaneous Hy2Inbound nodes in one process (independent users & SSL_CTX).
+    {
+        uint16_t port_a = free_udp_port(AF_INET);
+        uint16_t port_b = free_udp_port(AF_INET);
+        Hy2Inbound node_a("hy2-node-a", server_outbound, server_stats);
+        Hy2Inbound node_b("hy2-node-b", server_outbound, server_stats);
+        assert(node_a.add_user({"a@example", "pass-only-on-a"}));
+        assert(node_b.add_user({"b@example", "pass-only-on-b"}));
+        assert(node_a.listen("127.0.0.1", port_a, cert, key, true));
+        assert(node_b.listen("127.0.0.1", port_b, cert, key, true));
+
+        auto land_a = make_hy2_landing(Hy2LandingConfig{
+            "127.0.0.1", port_a, "pass-only-on-a", "localhost", true, "", "", nullptr});
+        auto land_b = make_hy2_landing(Hy2LandingConfig{
+            "127.0.0.1", port_b, "pass-only-on-b", "localhost", true, "", "", nullptr});
+        auto cross_ab = make_hy2_landing(Hy2LandingConfig{
+            "127.0.0.1", port_a, "pass-only-on-b", "localhost", true, "", "", nullptr});
+
+        // Cross credentials rejected cleanly.
+        bool cross_rejected = false;
+        try {
+            (void)cross_ab(Destination{"hy2-echo.test", echo_port, Transport::Tcp});
+        } catch (const OpenError&) {
+            cross_rejected = true;
+        }
+        assert(cross_rejected);
+
+        // Concurrent traffic to both nodes simultaneously.
+        std::thread ta([&]() {
+            auto sa = land_a(Destination{"hy2-echo.test", echo_port, Transport::Tcp});
+            assert(sa != nullptr);
+            const std::string ma = "hello-from-node-a";
+            write_stream_all(*sa, reinterpret_cast<const uint8_t*>(ma.data()), ma.size());
+            std::vector<uint8_t> ga(ma.size());
+            read_stream_exact(*sa, ga.data(), ga.size());
+            assert(std::string(ga.begin(), ga.end()) == ma);
+        });
+        std::thread tb([&]() {
+            auto sb = land_b(Destination{"hy2-echo.test", echo_port, Transport::Tcp});
+            assert(sb != nullptr);
+            const std::string mb = "hello-from-node-b";
+            write_stream_all(*sb, reinterpret_cast<const uint8_t*>(mb.data()), mb.size());
+            std::vector<uint8_t> gb(mb.size());
+            read_stream_exact(*sb, gb.data(), gb.size());
+            assert(std::string(gb.begin(), gb.end()) == mb);
+        });
+        ta.join();
+        tb.join();
+    }
+
+    // 8. IPv6 (::1) Hy2Inbound <-> make_hy2_landing (when IPv6 loopback is available).
+    if (uint16_t v6_port = free_udp_port(AF_INET6); v6_port != 0) {
+        Hy2Inbound v6_inbound("hy2-v6", server_outbound, server_stats);
+        assert(v6_inbound.add_user({"v6@example", "hy2-v6-secret"}));
+        if (v6_inbound.listen("::1", v6_port, cert, key, true)) {
+            auto v6_land = make_hy2_landing(Hy2LandingConfig{
+                "::1", v6_port, "hy2-v6-secret", "localhost", false, cert, "", nullptr});
+            auto s = v6_land(Destination{"hy2-echo.test", echo_port, Transport::Tcp});
+            assert(s != nullptr);
+            const std::string msg = "ipv6-hy2-ok";
+            write_stream_all(*s, reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
+            std::vector<uint8_t> got(msg.size());
+            read_stream_exact(*s, got.data(), got.size());
+            assert(std::string(got.begin(), got.end()) == msg);
+        }
+    }
+
+    std::printf("hy2 inbound + landing end-to-end tests ok\n");
     return 0;
 }

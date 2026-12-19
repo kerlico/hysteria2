@@ -1,440 +1,1468 @@
 #include "hy2.hpp"
+#include "lsquic_raw.h"
 
 #include <lsquic.h>
 #include <lsxpack_header.h>
+#include <openssl/blake2.h>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
+#include <openssl/rand.h>
 #include <openssl/x509.h>
+#include <openssl/x509_vfy.h>
 
+#include <algorithm>
 #include <arpa/inet.h>
+#include <array>
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <fcntl.h>
+#include <functional>
+#include <map>
+#include <mutex>
 #include <netinet/in.h>
+#include <optional>
+#include <poll.h>
+#include <set>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
+#include <unordered_map>
+#include <vector>
 
 namespace kerlico {
 
 namespace {
 
-void write_varint(std::vector<uint8_t>& out, uint64_t value) {
-    if (value < (1ULL << 6)) {
-        out.push_back(uint8_t(value));
-    } else if (value < (1ULL << 14)) {
-        out.push_back(uint8_t(value >> 8) | 0x40);
-        out.push_back(uint8_t(value));
-    } else if (value < (1ULL << 30)) {
-        out.push_back(uint8_t(value >> 24) | 0x80);
-        out.push_back(uint8_t(value >> 16));
-        out.push_back(uint8_t(value >> 8));
-        out.push_back(uint8_t(value));
-    } else {
-        out.push_back(0xC0);
-        for (int i = 7; i >= 0; --i) out.push_back(uint8_t(value >> (i * 8)));
+constexpr uint64_t kTcpRequestId = 0x401;
+constexpr size_t kMaxAddressLen = 2048;
+constexpr size_t kMaxMessageLen = 2048;
+constexpr size_t kMaxPaddingLen = 4096;
+constexpr size_t kMaxUdpPayload = 65527;
+constexpr size_t kMaxPartialPackets = 128;
+constexpr size_t kMaxPartialBytes = 1024 * 1024;
+constexpr size_t kMaxStreamBacklog = 1024 * 1024;
+constexpr auto kFragmentTtl = std::chrono::seconds(5);
+constexpr auto kHandshakeTimeout = std::chrono::seconds(6);
+constexpr auto kUdpLandingIdleTimeout = std::chrono::seconds(5);
+constexpr auto kUdpTargetIdleTimeout = std::chrono::seconds(30);
+
+void ensure_lsquic_global_init() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        lsquic_global_init(LSQUIC_GLOBAL_CLIENT | LSQUIC_GLOBAL_SERVER);
+    });
+}
+
+void set_nonblocking(int fd) {
+    int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
 }
 
-// Returns the decoded value and advances `at`.
-uint64_t read_varint(const uint8_t* data, size_t length, size_t& at) {
-    if (at >= length) return ~0ULL;
-    uint8_t prefix = data[at];
-    uint8_t marker = prefix >> 6;
-    size_t count = size_t(1) << marker;
-    if (at + count > length) return ~0ULL;
-    uint64_t value = uint64_t(prefix & 0x3F);
-    for (size_t i = 1; i < count; ++i) value = (value << 8) | data[at + i];
-    at += count;
-    return value;
+void set_nosigpipe(int fd) {
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#else
+    (void)fd;
+#endif
 }
 
-constexpr uint64_t kTcpRequestId = 0x401;
+std::string strip_brackets(const std::string& host) {
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        return host.substr(1, host.size() - 2);
+    }
+    return host;
+}
 
-// The auth request headers we must recognize: :path == /auth,
-// :method == POST, Hysteria-Auth carrying the credential.
-struct AuthHeaders {
-    bool have_path{}, have_method{}, have_host{};
-    std::string path, method, auth;
+std::string ascii_lower(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+bool constant_time_eq(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    return CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
+}
+
+bool parse_sockaddr(const std::string& address, uint16_t port, sockaddr_storage& out,
+                    socklen_t& out_len, int& out_family) {
+    std::memset(&out, 0, sizeof(out));
+    std::string clean = strip_brackets(address);
+    in_addr v4{};
+    if (::inet_pton(AF_INET, clean.c_str(), &v4) == 1) {
+        auto* sin = reinterpret_cast<sockaddr_in*>(&out);
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons(port);
+        sin->sin_addr = v4;
+        out_len = sizeof(sockaddr_in);
+        out_family = AF_INET;
+        return true;
+    }
+    in6_addr v6{};
+    if (::inet_pton(AF_INET6, clean.c_str(), &v6) == 1) {
+        auto* sin6 = reinterpret_cast<sockaddr_in6*>(&out);
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons(port);
+        sin6->sin6_addr = v6;
+        out_len = sizeof(sockaddr_in6);
+        out_family = AF_INET6;
+        return true;
+    }
+    return false;
+}
+
+// --- QUIC varint helpers (RFC 9000 §16) ---
+
+size_t varint_len(uint64_t value) {
+    if (value < (1ULL << 6)) return 1;
+    if (value < (1ULL << 14)) return 2;
+    if (value < (1ULL << 30)) return 4;
+    return 8;
+}
+
+void write_varint(std::vector<uint8_t>& out, uint64_t value) {
+    if (value < (1ULL << 6)) {
+        out.push_back(static_cast<uint8_t>(value));
+    } else if (value < (1ULL << 14)) {
+        out.push_back(static_cast<uint8_t>((value >> 8) | 0x40));
+        out.push_back(static_cast<uint8_t>(value));
+    } else if (value < (1ULL << 30)) {
+        out.push_back(static_cast<uint8_t>((value >> 24) | 0x80));
+        out.push_back(static_cast<uint8_t>(value >> 16));
+        out.push_back(static_cast<uint8_t>(value >> 8));
+        out.push_back(static_cast<uint8_t>(value));
+    } else {
+        uint64_t tagged = (value & ((1ULL << 62) - 1)) | (3ULL << 62);
+        for (int i = 7; i >= 0; --i) {
+            out.push_back(static_cast<uint8_t>(tagged >> (i * 8)));
+        }
+    }
+}
+
+bool read_varint(const uint8_t* data, size_t length, size_t& at, uint64_t& value) {
+    if (at >= length) return false;
+    uint8_t prefix = data[at];
+    size_t count = size_t(1) << (prefix >> 6);
+    if (at + count > length) return false;
+    uint64_t v = uint64_t(prefix & 0x3F);
+    for (size_t i = 1; i < count; ++i) {
+        v = (v << 8) | data[at + i];
+    }
+    at += count;
+    value = v;
+    return true;
+}
+
+// --- Hysteria 2 address helpers ("host:port" / "[ipv6]:port") ---
+
+bool split_hy2_address(const std::string& address, std::string& out_host,
+                       uint16_t& out_port) {
+    if (address.empty() || address.size() > kMaxAddressLen) return false;
+    auto colon = address.rfind(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 >= address.size()) {
+        return false;
+    }
+    std::string port_str = address.substr(colon + 1);
+    for (char c : port_str) {
+        if (c < '0' || c > '9') return false;
+    }
+    unsigned long p = 0;
+    try {
+        p = std::stoul(port_str);
+    } catch (...) {
+        return false;
+    }
+    if (p == 0 || p > 65535) return false;
+
+    std::string raw_host = address.substr(0, colon);
+    if (raw_host.size() >= 2 && raw_host.front() == '[' && raw_host.back() == ']') {
+        std::string inner = raw_host.substr(1, raw_host.size() - 2);
+        std::string ip_only = inner;
+        auto pct = ip_only.find('%');
+        if (pct != std::string::npos) ip_only.erase(pct);
+        in6_addr v6{};
+        if (::inet_pton(AF_INET6, ip_only.c_str(), &v6) != 1) return false;
+        out_host = std::move(inner);
+    } else {
+        if (raw_host.find_first_of("[]:") != std::string::npos) return false;
+        for (unsigned char ch : raw_host) {
+            if (ch <= 0x20 || ch == 0x7F) return false;
+        }
+        out_host = std::move(raw_host);
+    }
+    out_port = static_cast<uint16_t>(p);
+    return !out_host.empty();
+}
+
+std::optional<std::string> format_hy2_address(const std::string& host, uint16_t port) {
+    if (host.empty() || port == 0) return std::nullopt;
+    std::string clean = strip_brackets(host);
+    std::string formatted = (clean.find(':') != std::string::npos)
+                                ? ("[" + clean + "]:" + std::to_string(port))
+                                : (clean + ":" + std::to_string(port));
+    std::string check_h;
+    uint16_t check_p = 0;
+    if (!split_hy2_address(formatted, check_h, check_p)) return std::nullopt;
+    return formatted;
+}
+
+std::string random_ascii_padding(size_t min_len, size_t max_len) {
+    static constexpr char kAlphabet[] =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    constexpr size_t kAlphaLen = sizeof(kAlphabet) - 1;
+    uint16_t r = 0;
+    RAND_bytes(reinterpret_cast<uint8_t*>(&r), sizeof(r));
+    size_t span = (max_len > min_len) ? (max_len - min_len + 1) : 1;
+    size_t len = min_len + (static_cast<size_t>(r) % span);
+    std::vector<uint8_t> raw(len);
+    if (len > 0) RAND_bytes(raw.data(), raw.size());
+    std::string out(len, 'a');
+    for (size_t i = 0; i < len; ++i) {
+        out[i] = kAlphabet[raw[i] % kAlphaLen];
+    }
+    return out;
+}
+
+// --- Hysteria 2 TCPRequest (0x401) & TCPResponse framing ---
+
+std::optional<std::vector<uint8_t>> encode_tcp_request(const std::string& host,
+                                                       uint16_t port) {
+    auto addr = format_hy2_address(host, port);
+    if (!addr.has_value()) return std::nullopt;
+    std::string pad = random_ascii_padding(64, 256);
+    std::vector<uint8_t> out;
+    out.reserve(4 + addr->size() + pad.size() + 4);
+    write_varint(out, kTcpRequestId);  // [0x44, 0x01]
+    write_varint(out, addr->size());
+    out.insert(out.end(), addr->begin(), addr->end());
+    write_varint(out, pad.size());
+    out.insert(out.end(), pad.begin(), pad.end());
+    return out;
+}
+
+std::vector<uint8_t> encode_tcp_response(bool ok, const std::string& message) {
+    std::string msg = message.substr(0, std::min(message.size(), kMaxMessageLen));
+    std::string pad = random_ascii_padding(64, 256);
+    std::vector<uint8_t> out;
+    out.reserve(1 + 4 + msg.size() + 4 + pad.size());
+    out.push_back(ok ? 0x00 : 0x01);
+    write_varint(out, msg.size());
+    out.insert(out.end(), msg.begin(), msg.end());
+    write_varint(out, pad.size());
+    out.insert(out.end(), pad.begin(), pad.end());
+    return out;
+}
+
+enum class FrameParse { NeedMore, Invalid, Ok };
+
+FrameParse try_parse_tcp_request(const std::vector<uint8_t>& buf, std::string& out_host,
+                                 uint16_t& out_port, size_t& out_consumed) {
+    size_t at = 0;
+    uint64_t id = 0;
+    if (!read_varint(buf.data(), buf.size(), at, id)) return FrameParse::NeedMore;
+    if (id != kTcpRequestId) return FrameParse::Invalid;
+
+    uint64_t addr_len = 0;
+    if (!read_varint(buf.data(), buf.size(), at, addr_len)) return FrameParse::NeedMore;
+    if (addr_len == 0 || addr_len > kMaxAddressLen) return FrameParse::Invalid;
+    if (buf.size() < at + addr_len) return FrameParse::NeedMore;
+    std::string addr(reinterpret_cast<const char*>(buf.data() + at),
+                     static_cast<size_t>(addr_len));
+    at += static_cast<size_t>(addr_len);
+
+    uint64_t pad_len = 0;
+    if (!read_varint(buf.data(), buf.size(), at, pad_len)) return FrameParse::NeedMore;
+    if (pad_len > kMaxPaddingLen) return FrameParse::Invalid;
+    if (buf.size() < at + pad_len) return FrameParse::NeedMore;
+    at += static_cast<size_t>(pad_len);
+
+    if (!split_hy2_address(addr, out_host, out_port)) return FrameParse::Invalid;
+    out_consumed = at;
+    return FrameParse::Ok;
+}
+
+FrameParse try_parse_tcp_response(const std::vector<uint8_t>& buf, bool& out_ok,
+                                  std::string& out_msg, size_t& out_consumed) {
+    if (buf.empty()) return FrameParse::NeedMore;
+    uint8_t status = buf[0];
+    size_t at = 1;
+
+    uint64_t msg_len = 0;
+    if (!read_varint(buf.data(), buf.size(), at, msg_len)) return FrameParse::NeedMore;
+    if (msg_len > kMaxMessageLen) return FrameParse::Invalid;
+    if (buf.size() < at + msg_len) return FrameParse::NeedMore;
+    std::string msg(reinterpret_cast<const char*>(buf.data() + at),
+                    static_cast<size_t>(msg_len));
+    at += static_cast<size_t>(msg_len);
+
+    uint64_t pad_len = 0;
+    if (!read_varint(buf.data(), buf.size(), at, pad_len)) return FrameParse::NeedMore;
+    if (pad_len > kMaxPaddingLen) return FrameParse::Invalid;
+    if (buf.size() < at + pad_len) return FrameParse::NeedMore;
+    at += static_cast<size_t>(pad_len);
+
+    out_ok = (status == 0x00);
+    out_msg = std::move(msg);
+    out_consumed = at;
+    return FrameParse::Ok;
+}
+
+// --- Salamander BLAKE2b-256 UDP Obfuscation ---
+
+class SalamanderCodec {
+public:
+    SalamanderCodec() = default;
+    explicit SalamanderCodec(std::string password) : password_(std::move(password)) {}
+
+    void set_password(std::string password) { password_ = std::move(password); }
+    bool enabled() const { return !password_.empty(); }
+
+    void encode(const uint8_t* clear, size_t len, std::vector<uint8_t>& out) const {
+        out.resize(8 + len);
+        RAND_bytes(out.data(), 8);
+        uint8_t key[BLAKE2B256_DIGEST_LENGTH];
+        derive_mask(out.data(), key);
+        for (size_t i = 0; i < len; ++i) {
+            out[8 + i] = static_cast<uint8_t>(clear[i] ^ key[i % sizeof(key)]);
+        }
+    }
+
+    void encode_iov(const struct iovec* iov, size_t iovlen,
+                    std::vector<uint8_t>& out) const {
+        size_t total = 0;
+        for (size_t i = 0; i < iovlen; ++i) total += iov[i].iov_len;
+        out.resize(8 + total);
+        RAND_bytes(out.data(), 8);
+        uint8_t key[BLAKE2B256_DIGEST_LENGTH];
+        derive_mask(out.data(), key);
+        size_t off = 0;
+        for (size_t i = 0; i < iovlen; ++i) {
+            const auto* src = static_cast<const uint8_t*>(iov[i].iov_base);
+            for (size_t j = 0; j < iov[i].iov_len; ++j, ++off) {
+                out[8 + off] = static_cast<uint8_t>(src[j] ^ key[off % sizeof(key)]);
+            }
+        }
+    }
+
+    bool decode_in_place(uint8_t* wire, size_t wire_len, const uint8_t*& out_ptr,
+                         size_t& out_len) const {
+        if (wire_len <= 8) return false;
+        uint8_t key[BLAKE2B256_DIGEST_LENGTH];
+        derive_mask(wire, key);
+        size_t n = wire_len - 8;
+        uint8_t* body = wire + 8;
+        for (size_t i = 0; i < n; ++i) {
+            body[i] = static_cast<uint8_t>(body[i] ^ key[i % sizeof(key)]);
+        }
+        out_ptr = body;
+        out_len = n;
+        return true;
+    }
+
+private:
+    void derive_mask(const uint8_t salt[8],
+                     uint8_t out[BLAKE2B256_DIGEST_LENGTH]) const {
+        BLAKE2B_CTX ctx;
+        BLAKE2B256_Init(&ctx);
+        BLAKE2B256_Update(&ctx, password_.data(), password_.size());
+        BLAKE2B256_Update(&ctx, salt, 8);
+        BLAKE2B256_Final(out, &ctx);
+    }
+
+    std::string password_;
 };
 
-// Server-side ALPN selection (lsquic expects the SSL_CTX to answer the
-// client's ALPN list itself; see bin/test_cert.c select_alpn).
-const unsigned char kH3Alpn[] = "\x02h3";
+// --- Hysteria 2 UDP Datagram Framing & Fragment Reassembler ---
 
-int select_alpn(SSL*, const unsigned char** out, unsigned char* outlen,
-               const unsigned char* in, unsigned int inlen, void*) {
-    const unsigned char* table = kH3Alpn;
-    int result = SSL_select_next_proto(const_cast<unsigned char**>(out), outlen, in,
-                                       inlen, table, sizeof kH3Alpn - 1);
-    return result == OPENSSL_NPN_NEGOTIATED ? SSL_TLSEXT_ERR_OK
-                                            : SSL_TLSEXT_ERR_ALERT_FATAL;
+struct Hy2UdpFrameView {
+    uint32_t session_id{};
+    uint16_t packet_id{};
+    uint8_t frag_id{};
+    uint8_t frag_count{};
+    std::string address;
+    std::string host;
+    uint16_t port{};
+    const uint8_t* payload{};
+    size_t payload_len{};
+};
+
+std::optional<Hy2UdpFrameView> parse_hy2_udp_frame(const uint8_t* wire, size_t len) {
+    if (len < 8) return std::nullopt;
+    Hy2UdpFrameView v;
+    v.session_id = (uint32_t(wire[0]) << 24) | (uint32_t(wire[1]) << 16) |
+                   (uint32_t(wire[2]) << 8) | wire[3];
+    v.packet_id = static_cast<uint16_t>((uint16_t(wire[4]) << 8) | wire[5]);
+    v.frag_id = wire[6];
+    v.frag_count = wire[7];
+    if (v.frag_count == 0 || (v.frag_count > 1 && v.frag_id >= v.frag_count)) {
+        return std::nullopt;
+    }
+    size_t at = 8;
+    uint64_t addr_len = 0;
+    if (!read_varint(wire, len, at, addr_len)) return std::nullopt;
+    if (addr_len == 0 || addr_len > kMaxAddressLen || at + addr_len > len) {
+        return std::nullopt;
+    }
+    v.address.assign(reinterpret_cast<const char*>(wire + at),
+                     static_cast<size_t>(addr_len));
+    at += static_cast<size_t>(addr_len);
+    if (!split_hy2_address(v.address, v.host, v.port)) return std::nullopt;
+    v.payload = wire + at;
+    v.payload_len = len - at;
+    if (v.payload_len > kMaxUdpPayload) return std::nullopt;
+    return v;
 }
 
-// Header-set implementation (the header_bypass pattern from lsquic's
-// interop server): one fixed-size decode buffer per request.
+std::vector<uint8_t> encode_hy2_udp_piece(uint32_t session_id, uint16_t packet_id,
+                                          uint8_t frag_id, uint8_t frag_count,
+                                          const std::string& address,
+                                          const uint8_t* payload, size_t payload_len) {
+    std::vector<uint8_t> out;
+    out.reserve(8 + varint_len(address.size()) + address.size() + payload_len);
+    out.push_back(static_cast<uint8_t>(session_id >> 24));
+    out.push_back(static_cast<uint8_t>(session_id >> 16));
+    out.push_back(static_cast<uint8_t>(session_id >> 8));
+    out.push_back(static_cast<uint8_t>(session_id));
+    out.push_back(static_cast<uint8_t>(packet_id >> 8));
+    out.push_back(static_cast<uint8_t>(packet_id));
+    out.push_back(frag_id);
+    out.push_back(frag_count);
+    write_varint(out, address.size());
+    out.insert(out.end(), address.begin(), address.end());
+    if (payload_len > 0) {
+        out.insert(out.end(), payload, payload + payload_len);
+    }
+    return out;
+}
+
+bool slice_hy2_udp_datagram(uint32_t session_id, uint16_t next_packet_id,
+                            const std::string& address, const uint8_t* payload,
+                            size_t payload_len, size_t max_dg_bytes,
+                            std::deque<std::vector<uint8_t>>& out_frames) {
+    if (payload_len > kMaxUdpPayload) return false;
+    size_t hdr_len = 8 + varint_len(address.size()) + address.size();
+    if (max_dg_bytes <= hdr_len) return false;
+    size_t chunk = std::max<size_t>(1, max_dg_bytes - hdr_len);
+    size_t count = (payload_len == 0) ? 1 : ((payload_len + chunk - 1) / chunk);
+    if (count > 255) return false;
+
+    uint16_t pid = (count == 1) ? 0 : next_packet_id;
+    for (size_t idx = 0; idx < count; ++idx) {
+        size_t start = idx * chunk;
+        size_t end = std::min(payload_len, start + chunk);
+        out_frames.push_back(encode_hy2_udp_piece(
+            session_id, pid, static_cast<uint8_t>(idx), static_cast<uint8_t>(count),
+            address, (end > start) ? (payload + start) : nullptr, end - start));
+    }
+    return true;
+}
+
+struct CompleteUdpDatagram {
+    uint32_t session_id{};
+    std::string address;
+    std::string host;
+    uint16_t port{};
+    std::vector<uint8_t> payload;
+};
+
+class Hy2UdpReassembler {
+public:
+    std::optional<CompleteUdpDatagram> push(const uint8_t* wire, size_t len) {
+        auto piece = parse_hy2_udp_frame(wire, len);
+        if (!piece.has_value()) return std::nullopt;
+        if (piece->frag_count == 1) {
+            return CompleteUdpDatagram{
+                piece->session_id, piece->address, piece->host, piece->port,
+                std::vector<uint8_t>(piece->payload,
+                                     piece->payload + piece->payload_len)};
+        }
+
+        auto now = std::chrono::steady_clock::now();
+        for (auto it = partial_.begin(); it != partial_.end();) {
+            if (now - it->second.started >= kFragmentTtl) {
+                total_bytes_ -= it->second.bytes;
+                it = partial_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        auto key = std::make_pair(piece->session_id, piece->packet_id);
+        auto it = partial_.find(key);
+        if (it == partial_.end()) {
+            if (partial_.size() >= kMaxPartialPackets) return std::nullopt;
+            Partial entry;
+            entry.started = now;
+            entry.address = piece->address;
+            entry.host = piece->host;
+            entry.port = piece->port;
+            entry.parts.resize(piece->frag_count);
+            entry.pending = piece->frag_count;
+            it = partial_.emplace(key, std::move(entry)).first;
+        }
+
+        Partial& entry = it->second;
+        if (entry.address != piece->address ||
+            entry.parts.size() != piece->frag_count) {
+            return std::nullopt;
+        }
+        auto& slot = entry.parts[piece->frag_id];
+        if (slot.has_value()) return std::nullopt;  // duplicate fragment
+
+        if (entry.bytes + piece->payload_len > kMaxUdpPayload ||
+            total_bytes_ + piece->payload_len > kMaxPartialBytes) {
+            total_bytes_ -= entry.bytes;
+            partial_.erase(it);
+            return std::nullopt;
+        }
+
+        slot.emplace(piece->payload, piece->payload + piece->payload_len);
+        entry.bytes += piece->payload_len;
+        total_bytes_ += piece->payload_len;
+        entry.pending -= 1;
+        if (entry.pending != 0) return std::nullopt;
+
+        CompleteUdpDatagram out;
+        out.session_id = piece->session_id;
+        out.address = std::move(entry.address);
+        out.host = std::move(entry.host);
+        out.port = entry.port;
+        out.payload.reserve(entry.bytes);
+        for (auto& part : entry.parts) {
+            if (part.has_value()) {
+                out.payload.insert(out.payload.end(), part->begin(), part->end());
+            }
+        }
+        total_bytes_ -= entry.bytes;
+        partial_.erase(it);
+        return out;
+    }
+
+private:
+    struct Partial {
+        std::chrono::steady_clock::time_point started{};
+        std::string address;
+        std::string host;
+        uint16_t port{};
+        std::vector<std::optional<std::vector<uint8_t>>> parts;
+        size_t pending{};
+        size_t bytes{};
+    };
+
+    std::map<std::pair<uint32_t, uint16_t>, Partial> partial_;
+    size_t total_bytes_{0};
+};
+
+// Pending whole application UDP datagram queued for on_dg_write slicing.
+struct PendingOutDatagram {
+    uint32_t session_id{};
+    std::string address;
+    std::vector<uint8_t> payload;
+};
+
+// --- HTTP/3 HeaderSet decoding for both server and client ---
+
+struct DecodedHttpHeaders {
+    std::string method;
+    std::string path;
+    std::string authority;
+    std::string status;
+    std::string hysteria_auth;
+    std::string hysteria_udp;
+    std::string hysteria_cc_rx;
+};
+
 struct HeaderSet {
-    struct lsxpack_header xhdr;
-    std::vector<uint8_t> decode_buf;
-    size_t decode_off{};
-    AuthHeaders headers;
+    struct lsxpack_header xhdr{};
+    std::vector<char> decode_buf{std::vector<char>(16 * 1024)};
+    size_t decode_off{0};
+    DecodedHttpHeaders headers;
 };
 
 void* hsi_create(void* /*hsi_ctx*/, lsquic_stream_t* /*stream*/, int /*push*/) {
-    auto* set = new HeaderSet();
-    set->decode_buf.resize(16 * 1024);
-    return set;
+    return new HeaderSet();
 }
 
 struct lsxpack_header* hsi_prepare(void* set_p, struct lsxpack_header* hdr,
-                                   size_t /*space*/) {
+                                   size_t space) {
     auto* set = static_cast<HeaderSet*>(set_p);
     if (hdr) {
-        if (set->decode_off + lsxpack_header_get_dec_size(&set->xhdr) >=
-            set->decode_buf.size()) {
-            return nullptr;
-        }
-        set->decode_off += lsxpack_header_get_dec_size(&set->xhdr);
+        size_t used = lsxpack_header_get_dec_size(&set->xhdr);
+        if (set->decode_off + used > set->decode_buf.size()) return nullptr;
+        set->decode_off += used;
     }
-    lsxpack_header_prepare_decode(&set->xhdr,
-                                  reinterpret_cast<char*>(set->decode_buf.data()),
-                                  set->decode_off,
+    size_t need = std::max<size_t>(space, 256);
+    if (set->decode_off + need > set->decode_buf.size()) {
+        if (set->decode_buf.size() >= 64 * 1024) return nullptr;
+        set->decode_buf.resize(std::max(set->decode_buf.size() * 2,
+                                        set->decode_off + need));
+    }
+    lsxpack_header_prepare_decode(&set->xhdr, set->decode_buf.data(), set->decode_off,
                                   set->decode_buf.size() - set->decode_off);
     return &set->xhdr;
 }
 
 int hsi_process_header(void* set_p, struct lsxpack_header* hdr) {
     auto* set = static_cast<HeaderSet*>(set_p);
-    if (!hdr) return 0;  // end of header block
-    const char* name = lsxpack_header_get_name(hdr);
-    const char* value = lsxpack_header_get_value(hdr);
-    std::string key(name, hdr->name_len);
-    std::string val(value, hdr->val_len);
+    if (!hdr) return 0;
+    std::string key =
+        ascii_lower(std::string(lsxpack_header_get_name(hdr), hdr->name_len));
+    std::string val(lsxpack_header_get_value(hdr), hdr->val_len);
     if (key == ":path") {
-        set->headers.path = val;
-        set->headers.have_path = true;
+        set->headers.path = std::move(val);
     } else if (key == ":method") {
-        set->headers.method = val;
-        set->headers.have_method = true;
-    } else if (key == ":authority" || key == ":host") {
-        set->headers.have_host = true;
+        set->headers.method = std::move(val);
+    } else if (key == ":authority" || key == ":host" || key == "host") {
+        set->headers.authority = std::move(val);
+    } else if (key == ":status") {
+        set->headers.status = std::move(val);
     } else if (key == "hysteria-auth") {
-        set->headers.auth = val;
+        set->headers.hysteria_auth = std::move(val);
+    } else if (key == "hysteria-udp") {
+        set->headers.hysteria_udp = std::move(val);
+    } else if (key == "hysteria-cc-rx") {
+        set->headers.hysteria_cc_rx = std::move(val);
     }
     return 0;
 }
 
-void hsi_discard(void* set_p) { delete static_cast<HeaderSet*>(set_p); }
+void hsi_discard(void* set_p) {
+    delete static_cast<HeaderSet*>(set_p);
+}
 
-struct EngineState;  // forward
+const struct lsquic_hset_if kHy2HsetIf = {
+    hsi_create, hsi_prepare, hsi_process_header, hsi_discard,
+    static_cast<enum lsquic_hsi_flag>(0),
+};
 
-// Per-stream context: auth handshake or one TCP proxy flow.
-struct StreamCtx {
-    enum class Kind { Auth, Tcp, Masquerade } kind = Kind::Masquerade;
-    HeaderSet* headers{};
-    std::string auth;
-    // TCP flow after a successful 0x401 request:
-    Destination destination;
-    std::shared_ptr<InboundStream> user_stream;
-    std::vector<uint8_t> write_backlog;
-    std::vector<uint8_t> request_bytes;
-    bool response_sent{};
+const unsigned char kH3Alpn[] = "\x02h3";
+
+int select_alpn_h3(SSL*, const unsigned char** out, unsigned char* outlen,
+                   const unsigned char* in, unsigned int inlen, void*) {
+    int result = SSL_select_next_proto(const_cast<unsigned char**>(out), outlen, in,
+                                       inlen, kH3Alpn, sizeof(kH3Alpn) - 1);
+    return result == OPENSSL_NPN_NEGOTIATED ? SSL_TLSEXT_ERR_OK
+                                            : SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+// Helper for formatting lsxpack headers into a contiguous buffer.
+struct PackedHttpHeaders {
+    char buf[4096]{};
+    size_t off{0};
+    std::vector<struct lsxpack_header> items;
+
+    bool add(const char* name, const std::string& value) {
+        size_t nlen = std::strlen(name);
+        size_t vlen = value.size();
+        if (off + nlen + vlen > sizeof(buf)) return false;
+        std::memcpy(buf + off, name, nlen);
+        if (vlen > 0) std::memcpy(buf + off + nlen, value.data(), vlen);
+        struct lsxpack_header h{};
+        lsxpack_header_set_offset2(&h, buf + off, 0, nlen, nlen, vlen);
+        items.push_back(h);
+        off += nlen + vlen;
+        return true;
+    }
+
+    struct lsquic_http_headers view() {
+        struct lsquic_http_headers out{};
+        out.count = static_cast<int>(items.size());
+        out.headers = items.data();
+        return out;
+    }
+};
+
+// Shared bidirectional TCP stream bridge between worker thread and lsquic
+// engine event thread.
+struct QuicTcpBridge {
+    std::mutex mutex;
+    std::condition_variable rx_cv;
+    std::condition_variable tx_cv;
+
+    std::deque<uint8_t> rx_pipe;
+    std::deque<uint8_t> tx_buf;
+
+    // Client-side TCPResponse status handshake:
+    bool resp_ready{false};
+    bool resp_ok{false};
+
+    bool remote_eof{false};
+    bool reset_error{false};
+    bool fin_after_tx{false};
+    bool engine_closed{false};
+    lsquic_stream_t* stream{nullptr};
+    std::function<void()> wake_write;
+
+    void push_rx(const uint8_t* data, size_t len) {
+        if (len == 0) return;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            rx_pipe.insert(rx_pipe.end(), data, data + len);
+        }
+        rx_cv.notify_all();
+    }
+
+    void mark_remote_eof(bool is_error) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            remote_eof = true;
+            if (is_error) reset_error = true;
+            if (!resp_ready) {
+                resp_ready = true;
+                resp_ok = false;
+            }
+        }
+        rx_cv.notify_all();
+        tx_cv.notify_all();
+    }
+
+    void mark_engine_closed() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            engine_closed = true;
+            remote_eof = true;
+            stream = nullptr;
+            wake_write = nullptr;
+            if (!resp_ready) {
+                resp_ready = true;
+                resp_ok = false;
+            }
+        }
+        rx_cv.notify_all();
+        tx_cv.notify_all();
+    }
+
+    size_t blocking_read(uint8_t* buffer, size_t capacity) {
+        std::unique_lock<std::mutex> lock(mutex);
+        rx_cv.wait(lock, [&] { return !rx_pipe.empty() || remote_eof; });
+        if (!rx_pipe.empty()) {
+            size_t n = std::min(capacity, rx_pipe.size());
+            for (size_t i = 0; i < n; ++i) {
+                buffer[i] = rx_pipe.front();
+                rx_pipe.pop_front();
+            }
+            return n;
+        }
+        if (reset_error) throw OpenError(OpenError::Kind::Transport);
+        return 0;
+    }
+
+    size_t blocking_write(const uint8_t* data, size_t length) {
+        if (length == 0) return 0;
+        std::function<void()> wake;
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            tx_cv.wait(lock, [&] {
+                return tx_buf.size() < kMaxStreamBacklog || engine_closed ||
+                       reset_error || fin_after_tx;
+            });
+            if (engine_closed || reset_error || fin_after_tx) {
+                throw OpenError(OpenError::Kind::Transport);
+            }
+            tx_buf.insert(tx_buf.end(), data, data + length);
+            wake = wake_write;
+        }
+        if (wake) wake();
+        return length;
+    }
+
+    void request_fin() {
+        std::function<void()> wake;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!fin_after_tx && !engine_closed) {
+                fin_after_tx = true;
+                wake = wake_write;
+            }
+        }
+        if (wake) wake();
+    }
+};
+
+void flush_bridge_on_engine(lsquic_stream_t* s,
+                            const std::shared_ptr<QuicTcpBridge>& bridge,
+                            bool& fin_sent) {
+    if (!s || !bridge) return;
+    bool notify_tx = false;
+    bool should_fin = false;
+    {
+        std::lock_guard<std::mutex> lock(bridge->mutex);
+        while (!bridge->tx_buf.empty()) {
+            uint8_t chunk[16 * 1024];
+            size_t take = std::min<size_t>(sizeof(chunk), bridge->tx_buf.size());
+            for (size_t i = 0; i < take; ++i) chunk[i] = bridge->tx_buf[i];
+            ssize_t nw = lsquic_stream_write(s, chunk, take);
+            if (nw > 0) {
+                bridge->tx_buf.erase(bridge->tx_buf.begin(),
+                                     bridge->tx_buf.begin() + nw);
+                notify_tx = true;
+                if (static_cast<size_t>(nw) < take) break;
+            } else {
+                break;
+            }
+        }
+        if (bridge->tx_buf.empty()) {
+            if (bridge->fin_after_tx && !fin_sent) {
+                should_fin = true;
+            } else {
+                lsquic_stream_wantwrite(s, 0);
+            }
+        } else {
+            lsquic_stream_wantwrite(s, 1);
+        }
+    }
+    if (notify_tx) {
+        lsquic_stream_flush(s);
+        bridge->tx_cv.notify_all();
+    }
+    if (should_fin && !fin_sent) {
+        fin_sent = true;
+        lsquic_stream_flush(s);
+        lsquic_stream_shutdown(s, 1);
+    }
+}
+
+class Hy2InboundTcpStream : public InboundStream {
+public:
+    explicit Hy2InboundTcpStream(std::shared_ptr<QuicTcpBridge> bridge)
+        : bridge_(std::move(bridge)) {}
+
+    ~Hy2InboundTcpStream() override { bridge_->request_fin(); }
+
+    size_t read(uint8_t* buffer, size_t capacity) override {
+        return bridge_->blocking_read(buffer, capacity);
+    }
+
+    size_t write(const uint8_t* data, size_t length) override {
+        return bridge_->blocking_write(data, length);
+    }
+
+    void report_connect(bool ok) override {
+        if (replied_.exchange(true, std::memory_order_acq_rel)) return;
+        auto frame = encode_tcp_response(ok, ok ? "" : "connect failed");
+        std::function<void()> wake;
+        {
+            std::lock_guard<std::mutex> lock(bridge_->mutex);
+            if (bridge_->engine_closed) return;
+            bridge_->tx_buf.insert(bridge_->tx_buf.begin(), frame.begin(), frame.end());
+            if (!ok) bridge_->fin_after_tx = true;
+            wake = bridge_->wake_write;
+        }
+        if (wake) wake();
+    }
+
+private:
+    std::shared_ptr<QuicTcpBridge> bridge_;
+    std::atomic<bool> replied_{false};
+};
+
+class Hy2InboundUdpTargetStream : public InboundStream {
+public:
+    explicit Hy2InboundUdpTargetStream(
+        std::function<void(const uint8_t*, size_t)> on_reply)
+        : on_reply_(std::move(on_reply)) {}
+
+    size_t read(uint8_t* buffer, size_t capacity) override {
+        std::unique_lock<std::mutex> lock(mutex_);
+        bool ok = cv_.wait_for(lock, kUdpTargetIdleTimeout,
+                               [&] { return !pending_.empty() || closed_; });
+        if (!ok || pending_.empty()) return 0;
+        if (pending_.front().size() > capacity) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+        size_t n = pending_.front().size();
+        if (n > 0) std::memcpy(buffer, pending_.front().data(), n);
+        pending_.pop_front();
+        return n;
+    }
+
+    size_t write(const uint8_t* data, size_t length) override {
+        on_reply_(data, length);
+        return length;
+    }
+
+    void push(std::vector<uint8_t> datagram) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (closed_ || pending_.size() >= 128) return;
+            pending_.push_back(std::move(datagram));
+        }
+        cv_.notify_all();
+    }
+
+    void close_input() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            closed_ = true;
+            pending_.clear();
+        }
+        cv_.notify_all();
+    }
+
+    bool is_closed() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return closed_;
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<std::vector<uint8_t>> pending_;
+    bool closed_{false};
+    std::function<void(const uint8_t*, size_t)> on_reply_;
+};
+
+struct StoredHy2User {
+    std::string email;
+    std::string password;
+    std::shared_ptr<void> generation;
+};
+
+struct EngineMailbox {
+    std::mutex mutex;
+    std::deque<std::function<void()>> tasks;
+    int wake_write_fd{-1};
+    bool wake_armed{false};
+    bool closed{false};
+
+    void attach_pipe(int write_fd) {
+        std::lock_guard<std::mutex> lock(mutex);
+        wake_write_fd = write_fd;
+        wake_armed = false;
+        closed = false;
+    }
+
+    void clear_armed() {
+        std::lock_guard<std::mutex> lock(mutex);
+        wake_armed = false;
+    }
+
+    void wake() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (wake_write_fd >= 0 && !wake_armed) {
+            wake_armed = true;
+            uint8_t b = 1;
+            (void)::write(wake_write_fd, &b, 1);
+        }
+    }
+
+    void post(std::function<void()> fn) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (closed) return;
+        tasks.push_back(std::move(fn));
+        if (wake_write_fd >= 0 && !wake_armed) {
+            wake_armed = true;
+            uint8_t b = 1;
+            (void)::write(wake_write_fd, &b, 1);
+        }
+    }
+
+    void drain() {
+        std::deque<std::function<void()>> batch;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            batch.swap(tasks);
+        }
+        for (auto& fn : batch) {
+            if (fn) fn();
+        }
+    }
+
+    void shutdown() {
+        std::deque<std::function<void()>> discarded;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            closed = true;
+            wake_write_fd = -1;
+            discarded.swap(tasks);
+        }
+    }
+};
+
+struct Hy2ServerDispatchRefs {
+    std::string tag;
+    Outbound& outbound;
+    Stats& stats;
+    std::mutex workers_mutex;
+    std::condition_variable workers_cv;
+    size_t active_tcp_workers{0};
+
+    Hy2ServerDispatchRefs(std::string t, Outbound& ob, Stats& st)
+        : tag(std::move(t)), outbound(ob), stats(st) {}
+
+    void enter_tcp() {
+        std::lock_guard<std::mutex> lock(workers_mutex);
+        ++active_tcp_workers;
+    }
+
+    void leave_tcp() {
+        {
+            std::lock_guard<std::mutex> lock(workers_mutex);
+            if (active_tcp_workers > 0) --active_tcp_workers;
+        }
+        workers_cv.notify_all();
+    }
+
+    void wait_tcp_drained() {
+        std::unique_lock<std::mutex> lock(workers_mutex);
+        workers_cv.wait_for(lock, std::chrono::seconds(2),
+                            [&] { return active_tcp_workers == 0; });
+    }
 };
 
 }  // namespace
 
-// The internal engine state: UDP socket, lsquic engine, event thread.
-struct Hy2Inbound::Impl {
-    explicit Impl(std::string tag_, Outbound& outbound_, Stats& stats_)
-        : tag(std::move(tag_)), outbound(outbound_), stats(stats_) {}
+// =============================================================== Hy2Inbound ==
 
-    std::string tag;
-    Outbound& outbound;
-    Stats& stats;
-    SSL_CTX* ssl_ctx{};
+struct Hy2Inbound::Impl {
+    struct ServerConnCtx;
+    struct ServerStreamCtx;
+
+    std::shared_ptr<Hy2ServerDispatchRefs> dispatch_refs;
+    std::shared_ptr<EngineMailbox> mailbox{std::make_shared<EngineMailbox>()};
+    SSL_CTX* ssl_ctx{nullptr};
+    lsquic_engine_t* engine{nullptr};
     int fd{-1};
-    uint16_t port{};
-    sockaddr_in bind_addr{};
+    int wake_pipe[2]{-1, -1};
+    sockaddr_storage bind_addr{};
+    socklen_t bind_addr_len{0};
     bool allow_udp{true};
+    SalamanderCodec salamander;
+
     std::atomic<bool> stopping{false};
     std::thread event_thread;
-    lsquic_engine_t* engine{};
+
     std::mutex users_mutex;
-    std::map<std::string, std::string> credentials;  // password -> email
+    std::map<std::string, StoredHy2User> users;  // email -> user
 
-    // The user-facing TCP flow: buffered reads from the QUIC stream.
-    class Hy2Stream : public InboundStream {
-    public:
-        Hy2Stream() = default;
+    std::set<ServerConnCtx*> conns;
 
-        size_t read(uint8_t* buffer, size_t capacity) override {
-            std::unique_lock<std::mutex> lock(mutex_);
-            ready_.wait(lock, [&] { return !pending_.empty() || closed_; });
-            if (pending_.empty()) return 0;
-            size_t n = std::min(capacity, pending_.front().size());
-            std::memcpy(buffer, pending_.front().data(), n);
-            pending_.pop_front();
-            return n;
+    Impl(std::string tag_, Outbound& outbound_, Stats& stats_)
+        : dispatch_refs(std::make_shared<Hy2ServerDispatchRefs>(
+              std::move(tag_), outbound_, stats_)) {}
+
+    struct ServerConnCtx {
+        Impl* impl{nullptr};
+        lsquic_conn_t* conn{nullptr};
+        bool authenticated{false};
+        std::string user_email;
+        std::weak_ptr<void> user_gen;
+
+        Hy2UdpReassembler reassembler;
+        uint16_t next_packet_id{1};
+        std::deque<PendingOutDatagram> dg_pending;
+        std::deque<std::vector<uint8_t>> dg_wire_frames;
+
+        std::map<std::pair<uint32_t, std::string>,
+                 std::shared_ptr<Hy2InboundUdpTargetStream>>
+            udp_targets;
+        std::set<std::shared_ptr<QuicTcpBridge>> tcp_bridges;
+
+        bool is_auth_current() const {
+            return authenticated && !user_gen.expired();
         }
-
-        size_t write(const uint8_t* data, size_t length) override {
-            std::lock_guard<std::mutex> lock(write_mutex_);
-            on_write_(data, length);
-            return length;
-        }
-
-        void push(std::vector<uint8_t> payload) {
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                pending_.push_back(std::move(payload));
-            }
-            ready_.notify_all();
-        }
-
-        void close_input() {
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                closed_ = true;
-            }
-            ready_.notify_all();
-        }
-
-        void set_writer(std::function<void(const uint8_t*, size_t)> writer) {
-            std::lock_guard<std::mutex> lock(write_mutex_);
-            on_write_ = std::move(writer);
-        }
-
-        void report_connect(bool) override {}
-
-    private:
-            std::mutex mutex_, write_mutex_;
-        std::condition_variable ready_;
-        std::deque<std::vector<uint8_t>> pending_;
-        bool closed_{false};
-        std::function<void(const uint8_t*, size_t)> on_write_;
     };
 
-    // --- lsquic callbacks (static, receive Impl* via stream_if ctx) ---
-    static lsquic_conn_ctx_t* on_new_conn(void* ctx, lsquic_conn_t*) {
-        return nullptr;
+    struct ServerStreamCtx {
+        Impl* impl{nullptr};
+        ServerConnCtx* conn_ctx{nullptr};
+        enum class Mode { Undecided, HttpAuth, HttpMasquerade, RawTcp } mode{
+            Mode::Undecided};
+        HeaderSet* hset{nullptr};
+        std::vector<uint8_t> req_buf;
+        bool tcp_opened{false};
+        bool fin_sent{false};
+        std::shared_ptr<QuicTcpBridge> bridge;
+    };
+
+    void post_task(std::function<void()> fn) { mailbox->post(std::move(fn)); }
+
+    void drain_tasks() { mailbox->drain(); }
+
+    std::optional<StoredHy2User> authenticate_credential(const std::string& pw) {
+        if (pw.empty()) return std::nullopt;
+        std::lock_guard<std::mutex> lock(users_mutex);
+        std::optional<StoredHy2User> found;
+        for (const auto& [_, user] : users) {
+            if (constant_time_eq(pw, user.password)) {
+                found = user;
+            }
+        }
+        return found;
     }
 
-    static void on_conn_closed(lsquic_conn_t*) {}
+    // --- lsquic server callbacks ---
 
-    static lsquic_stream_ctx_t* on_new_stream(void* ctx, lsquic_stream_t* s) {
-        auto ctx_ = static_cast<StreamCtx*>(new StreamCtx());
+    static SSL_CTX* get_ssl_ctx(void* peer_ctx, const sockaddr* /*local*/) {
+        auto* self = static_cast<Impl*>(peer_ctx);
+        return self ? self->ssl_ctx : nullptr;
+    }
+
+    static int send_packets(void* ctx, const struct lsquic_out_spec* specs,
+                            unsigned count) {
+        auto* self = static_cast<Impl*>(ctx);
+        int sent = 0;
+        std::vector<uint8_t> obfs_buf;
+        for (unsigned i = 0; i < count; ++i) {
+            socklen_t namelen = (specs[i].dest_sa->sa_family == AF_INET)
+                                    ? sizeof(sockaddr_in)
+                                    : sizeof(sockaddr_in6);
+            ssize_t n = -1;
+            if (self->salamander.enabled()) {
+                self->salamander.encode_iov(specs[i].iov, specs[i].iovlen, obfs_buf);
+                n = ::sendto(self->fd, obfs_buf.data(), obfs_buf.size(), 0,
+                             specs[i].dest_sa, namelen);
+            } else {
+                struct msghdr msg{};
+                msg.msg_name = const_cast<sockaddr*>(specs[i].dest_sa);
+                msg.msg_namelen = namelen;
+                msg.msg_iov = specs[i].iov;
+                msg.msg_iovlen = static_cast<int>(specs[i].iovlen);
+                n = ::sendmsg(self->fd, &msg, 0);
+            }
+            if (n >= 0) {
+                ++sent;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            } else {
+                ++sent;  // avoid aborting engine batch on transient loopback error
+            }
+        }
+        return sent;
+    }
+
+    static lsquic_conn_ctx_t* on_new_conn(void* stream_if_ctx, lsquic_conn_t* c) {
+        auto* self = static_cast<Impl*>(stream_if_ctx);
+        auto* cctx = new ServerConnCtx();
+        cctx->impl = self;
+        cctx->conn = c;
+        self->conns.insert(cctx);
+        return reinterpret_cast<lsquic_conn_ctx_t*>(cctx);
+    }
+
+    static void on_conn_closed(lsquic_conn_t* c) {
+        auto* cctx = reinterpret_cast<ServerConnCtx*>(lsquic_conn_get_ctx(c));
+        if (!cctx) return;
+        lsquic_conn_set_ctx(c, nullptr);
+        if (cctx->impl) {
+            cctx->impl->conns.erase(cctx);
+        }
+        for (auto& [_, ustream] : cctx->udp_targets) {
+            if (ustream) ustream->close_input();
+        }
+        cctx->udp_targets.clear();
+        for (auto& br : cctx->tcp_bridges) {
+            if (br) br->mark_engine_closed();
+        }
+        cctx->tcp_bridges.clear();
+        delete cctx;
+    }
+
+    static lsquic_stream_ctx_t* on_new_stream(void* stream_if_ctx,
+                                              lsquic_stream_t* s) {
+        if (!s) return nullptr;
+        auto* self = static_cast<Impl*>(stream_if_ctx);
+        auto* cctx = reinterpret_cast<ServerConnCtx*>(
+            lsquic_conn_get_ctx(lsquic_stream_conn(s)));
+        hy2_lsquic_stream_install_detector(s);
+        auto* sctx = new ServerStreamCtx();
+        sctx->impl = self;
+        sctx->conn_ctx = cctx;
         lsquic_stream_wantread(s, 1);
-        return reinterpret_cast<lsquic_stream_ctx_t*>(ctx_);
+        return reinterpret_cast<lsquic_stream_ctx_t*>(sctx);
     }
 
     static void on_read(lsquic_stream_t* s, lsquic_stream_ctx_t* h) {
-        auto impl = current();
-        auto ctx_ = reinterpret_cast<StreamCtx*>(h);
-        if (!ctx_->headers) {
-            ctx_->headers = static_cast<HeaderSet*>(lsquic_stream_get_hset(s));
-            if (!ctx_->headers) {
+        auto* sctx = reinterpret_cast<ServerStreamCtx*>(h);
+        if (!sctx || !sctx->impl || !sctx->conn_ctx) {
+            lsquic_stream_close(s);
+            return;
+        }
+
+        if (sctx->mode == ServerStreamCtx::Mode::Undecided) {
+            if (hy2_lsquic_stream_is_raw(s)) {
+                if (!sctx->conn_ctx->is_auth_current()) {
+                    lsquic_stream_close(s);
+                    return;
+                }
+                sctx->mode = ServerStreamCtx::Mode::RawTcp;
+            } else {
+                sctx->hset = static_cast<HeaderSet*>(lsquic_stream_get_hset(s));
+                if (!sctx->hset) {
+                    lsquic_stream_close(s);
+                    return;
+                }
+                const auto& hdrs = sctx->hset->headers;
+                bool is_auth =
+                    (hdrs.method == "POST" && hdrs.path == "/auth" &&
+                     (hdrs.authority.empty() || hdrs.authority == "hysteria"));
+                sctx->mode = is_auth ? ServerStreamCtx::Mode::HttpAuth
+                                     : ServerStreamCtx::Mode::HttpMasquerade;
+            }
+        }
+
+        if (sctx->mode == ServerStreamCtx::Mode::HttpAuth ||
+            sctx->mode == ServerStreamCtx::Mode::HttpMasquerade) {
+            uint8_t discard[4096];
+            ssize_t n = lsquic_stream_read(s, discard, sizeof(discard));
+            if (n > 0) return;
+            if (n < 0) {
+                if (errno == EWOULDBLOCK || errno == EAGAIN) return;
                 lsquic_stream_close(s);
                 return;
             }
-            // /auth is the Hysteria handshake; everything else masquerades
-            // as a plain web server (generic 200).
-            ctx_->auth = ctx_->headers->headers.auth;
-            ctx_->kind = ctx_->headers->headers.path == "/auth" &&
-                                 ctx_->headers->headers.method == "POST"
-                             ? StreamCtx::Kind::Auth
-                             : StreamCtx::Kind::Masquerade;
-        }
-
-        uint8_t buffer[16 * 1024];
-        ssize_t n = lsquic_stream_read(s, buffer, sizeof buffer);
-        if (n == 0) {
-            if (ctx_->kind == StreamCtx::Kind::Auth) impl->finish_auth(s, ctx_);
-            else lsquic_stream_shutdown(s, 0);
-            return;
-        }
-        if (n < 0) {
-            lsquic_stream_close(s);
-            return;
-        }
-
-        if (ctx_->kind == StreamCtx::Kind::Auth) {
-            ctx_->auth.append(reinterpret_cast<char*>(buffer), size_t(n));
-            // The client half-closes after sending the auth body.
-            if (n == 0) impl->finish_auth(s, ctx_);
-            return;
-        }
-        if (ctx_->kind == StreamCtx::Kind::Masquerade) {
-            if (n == 0) {
-                // A plain web request: masquerade as a standard HTTP/3
-                // server with an empty 200.
-                struct HBuf2 { unsigned off; char buf[256]; } hbuf{};
-                struct lsxpack_header arr[1];
-                memcpy(hbuf.buf, ":status", 7);
-                memcpy(hbuf.buf + 7, "200", 3);
-                lsxpack_header_set_offset2(&arr[0], hbuf.buf, 0, 7, 7, 3);
-                struct lsquic_http_headers headers;
-                headers.count = 1;
-                headers.headers = arr;
-                lsquic_stream_send_headers(s, &headers, 1);
+            // EOF reached on HTTP/3 request stream -> send HTTP/3 response.
+            if (sctx->mode == ServerStreamCtx::Mode::HttpAuth) {
+                sctx->impl->respond_auth(s, sctx);
+            } else {
+                sctx->impl->respond_masquerade(s, "404");
             }
             return;
         }
 
-        // TCP request path: parse the 0x401 framing from the stream bytes.
-        ctx_->request_bytes.insert(ctx_->request_bytes.end(), buffer, buffer + n);
-        impl->try_open_tcp(s, ctx_);
+        // Raw Hysteria 2 0x401 bidirectional TCP stream:
+        uint8_t buf[32 * 1024];
+        ssize_t n = lsquic_stream_read(s, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EWOULDBLOCK || errno == EAGAIN) return;
+            if (sctx->bridge) sctx->bridge->mark_remote_eof(true);
+            lsquic_stream_close(s);
+            return;
+        }
+        if (n == 0) {
+            lsquic_stream_wantread(s, 0);
+            lsquic_stream_shutdown(s, 0);
+            if (sctx->bridge) {
+                sctx->bridge->mark_remote_eof(false);
+            } else {
+                lsquic_stream_close(s);
+            }
+            return;
+        }
+
+        if (sctx->tcp_opened) {
+            if (sctx->bridge) {
+                sctx->bridge->push_rx(buf, static_cast<size_t>(n));
+            }
+            return;
+        }
+
+        sctx->req_buf.insert(sctx->req_buf.end(), buf, buf + n);
+        std::string host;
+        uint16_t port = 0;
+        size_t consumed = 0;
+        FrameParse fp =
+            try_parse_tcp_request(sctx->req_buf, host, port, consumed);
+        if (fp == FrameParse::NeedMore) {
+            if (sctx->req_buf.size() > kMaxAddressLen + kMaxPaddingLen + 32) {
+                lsquic_stream_close(s);
+            }
+            return;
+        }
+        if (fp == FrameParse::Invalid || !sctx->conn_ctx->is_auth_current()) {
+            auto err_resp = encode_tcp_response(false, "invalid destination");
+            lsquic_stream_write(s, err_resp.data(), err_resp.size());
+            lsquic_stream_flush(s);
+            lsquic_stream_close(s);
+            return;
+        }
+
+        sctx->tcp_opened = true;
+        auto bridge = std::make_shared<QuicTcpBridge>();
+        bridge->stream = s;
+        auto mb = sctx->impl->mailbox;
+        std::weak_ptr<QuicTcpBridge> weak_br = bridge;
+        bridge->wake_write = [mb, weak_br]() {
+            mb->post([weak_br]() {
+                if (auto br = weak_br.lock()) {
+                    lsquic_stream_t* st = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lock(br->mutex);
+                        st = br->stream;
+                    }
+                    if (st) lsquic_stream_wantwrite(st, 1);
+                }
+            });
+        };
+        if (consumed < sctx->req_buf.size()) {
+            bridge->push_rx(sctx->req_buf.data() + consumed,
+                            sctx->req_buf.size() - consumed);
+        }
+        sctx->req_buf.clear();
+        sctx->req_buf.shrink_to_fit();
+        sctx->bridge = bridge;
+        sctx->conn_ctx->tcp_bridges.insert(bridge);
+
+        auto user_stream = std::make_shared<Hy2InboundTcpStream>(bridge);
+        auto refs = sctx->impl->dispatch_refs;
+        Handoff flow{refs->tag, sctx->conn_ctx->user_email,
+                     Destination{std::move(host), port, Transport::Tcp},
+                     user_stream};
+        refs->enter_tcp();
+        std::thread([refs, flow = std::move(flow)]() mutable {
+            refs->outbound.dispatch_node(std::move(flow), refs->stats);
+            refs->leave_tcp();
+        }).detach();
     }
 
     static void on_write(lsquic_stream_t* s, lsquic_stream_ctx_t* h) {
-        auto ctx_ = reinterpret_cast<StreamCtx*>(h);
-        if (!ctx_->response_sent) {
-            return;  // headers not ready; on_read drives the state machine
-        }
-        auto impl = current();
-        impl->flush_stream(s, ctx_);
-    }
-
-    static void on_close(lsquic_stream_t* s, lsquic_stream_ctx_t* h) {
-        auto ctx_ = reinterpret_cast<StreamCtx*>(h);
-        if (ctx_->headers) hsi_discard(ctx_->headers);
-        if (auto flow = std::static_pointer_cast<Hy2Stream>(ctx_->user_stream)) {
-            flow->close_input();
-        }
-        delete ctx_;
-    }
-
-    static void on_datagram(lsquic_conn_t*, const void* buf, size_t) {
-        // UDP relay arrives with the datagram plumbing; the auth-only
-        // baseline ignores datagrams (the spec allows silently discarding).
-    }
-
-    static Impl* current() { return current_impl; }
-    static Impl* current_impl;
-
-    // --- state machine ---
-    void try_open_tcp(lsquic_stream_t* s, StreamCtx* ctx_) {
-        // [varint 0x401][varint addr len][addr][varint padding len][padding]
-        size_t at = 0;
-        uint64_t id = read_varint(ctx_->request_bytes.data(), ctx_->request_bytes.size(), at);
-        if (id == ~0ULL) return;
-        if (id != kTcpRequestId) {
-            lsquic_stream_close(s);
+        auto* sctx = reinterpret_cast<ServerStreamCtx*>(h);
+        if (!sctx || !sctx->bridge) {
+            lsquic_stream_wantwrite(s, 0);
             return;
         }
-        size_t need = at;
-        uint64_t addr_len = read_varint(ctx_->request_bytes.data(),
-                                        ctx_->request_bytes.size(), need);
-        if (addr_len == ~0ULL) return;
-        if (ctx_->request_bytes.size() < need + addr_len + 1) return;  // wait for more
-        size_t addr_at = need;
-        need += size_t(addr_len);
-        uint64_t padding_len =
-            read_varint(ctx_->request_bytes.data(), ctx_->request_bytes.size(), need);
-        if (padding_len == ~0ULL) return;
-        if (ctx_->request_bytes.size() < need + padding_len) return;
+        flush_bridge_on_engine(s, sctx->bridge, sctx->fin_sent);
+    }
 
-        std::string address(reinterpret_cast<const char*>(ctx_->request_bytes.data()) + addr_at,
-                            size_t(addr_len));
-        need += size_t(padding_len);
-
-        // host:port
-        auto colon = address.rfind(':');
-        if (colon == std::string::npos || colon + 1 >= address.size()) {
-            send_response(s, ctx_, 1, "bad address");
-            return;
+    static void on_reset(lsquic_stream_t* /*s*/, lsquic_stream_ctx_t* h,
+                         int /*how*/) {
+        auto* sctx = reinterpret_cast<ServerStreamCtx*>(h);
+        if (sctx && sctx->bridge) {
+            sctx->bridge->mark_remote_eof(true);
         }
-        std::string host = address.substr(0, colon);
-        uint16_t port = uint16_t(std::stoi(address.substr(colon + 1)));
-        ctx_->destination = Destination{host, port, Transport::Tcp};
+    }
 
-        // Initial payload: bytes after the framing.
-        std::vector<uint8_t> initial(ctx_->request_bytes.begin() + static_cast<long>(need),
-                                     ctx_->request_bytes.end());
-
-        auto user_stream = std::make_shared<Hy2Stream>();
-        auto stream_raw = user_stream.get();
-        user_stream->set_writer([s](const uint8_t* data, size_t length) {
-            // Buffered write: keep bytes for the on_write flush.
-            auto impl = current();
-            auto ctx_ = reinterpret_cast<StreamCtx*>(lsquic_stream_get_ctx(s));
-            if (ctx_) {
-                ctx_->write_backlog.insert(ctx_->write_backlog.end(), data, data + length);
-                impl->flush_stream(s, ctx_);
+    static void on_close(lsquic_stream_t* /*s*/, lsquic_stream_ctx_t* h) {
+        auto* sctx = reinterpret_cast<ServerStreamCtx*>(h);
+        if (!sctx) return;
+        if (sctx->hset) {
+            hsi_discard(sctx->hset);
+            sctx->hset = nullptr;
+        }
+        if (sctx->bridge) {
+            if (sctx->conn_ctx) {
+                sctx->conn_ctx->tcp_bridges.erase(sctx->bridge);
             }
-        });
-        if (!initial.empty()) user_stream->push(std::move(initial));
-        ctx_->user_stream = user_stream;
-
-        send_response(s, ctx_, 0, "");
-
-        Handoff flow{tag, "hy2-user", ctx_->destination, user_stream};
-        std::thread([this, flow = std::move(flow)]() mutable {
-            std::vector<Rule> no_rules;
-            outbound.dispatch(std::move(flow), no_rules, OutboundChoice::Default, stats,
-                              std::nullopt);
-        }).detach();
-        (void)stream_raw;
+            sctx->bridge->mark_engine_closed();
+        }
+        delete sctx;
     }
 
-    void send_response(lsquic_stream_t* s, StreamCtx* ctx_, uint8_t status,
-                       const std::string& message) {
-        // TCPResponse: [status][varint msg len][msg][varint padding len][padding]
-        std::vector<uint8_t> out;
-        out.push_back(status);
-        write_varint(out, message.size());
-        out.insert(out.end(), message.begin(), message.end());
-        write_varint(out, 0);
-        ctx_->write_backlog.insert(ctx_->write_backlog.end(), out.begin(), out.end());
-        ctx_->response_sent = true;
-        lsquic_stream_wantwrite(s, 1);
-    }
-
-    void flush_stream(lsquic_stream_t* s, StreamCtx* ctx_) {
-        if (ctx_->write_backlog.empty()) {
-            lsquic_stream_wantwrite(s, 0);
+    static void on_datagram(lsquic_conn_t* c, const void* buf, size_t sz) {
+        auto* cctx = reinterpret_cast<ServerConnCtx*>(lsquic_conn_get_ctx(c));
+        if (!cctx || !cctx->impl || !cctx->impl->allow_udp ||
+            !cctx->is_auth_current()) {
             return;
         }
-        ssize_t n = lsquic_stream_write(s, ctx_->write_backlog.data(),
-                                        ctx_->write_backlog.size());
-        if (n > 0) {
-            ctx_->write_backlog.erase(ctx_->write_backlog.begin(),
-                                      ctx_->write_backlog.begin() + n);
+        auto complete =
+            cctx->reassembler.push(static_cast<const uint8_t*>(buf), sz);
+        if (!complete.has_value()) return;
+
+        std::string norm_key = dns_wire::normalize_host(complete->host) + ":" +
+                               std::to_string(complete->port);
+        auto map_key = std::make_pair(complete->session_id, norm_key);
+
+        std::shared_ptr<Hy2InboundUdpTargetStream> target_stream;
+        bool spawn = false;
+        auto it = cctx->udp_targets.find(map_key);
+        if (it != cctx->udp_targets.end() && !it->second->is_closed()) {
+            target_stream = it->second;
+        } else {
+            Impl* impl_ptr = cctx->impl;
+            auto mb = cctx->impl->mailbox;
+            ServerConnCtx* cctx_ptr = cctx;
+            uint32_t sid = complete->session_id;
+            std::string reply_addr = complete->address;
+            target_stream = std::make_shared<Hy2InboundUdpTargetStream>(
+                [mb, impl_ptr, cctx_ptr, sid, reply_addr](const uint8_t* data,
+                                                          size_t len) {
+                    if (len > kMaxUdpPayload) return;
+                    std::vector<uint8_t> copy(data, data + len);
+                    mb->post([impl_ptr, cctx_ptr, sid, reply_addr,
+                              payload = std::move(copy)]() mutable {
+                        if (impl_ptr->conns.count(cctx_ptr) == 0 ||
+                            !cctx_ptr->conn) {
+                            return;
+                        }
+                        if (cctx_ptr->dg_pending.size() >= 512) return;
+                        cctx_ptr->dg_pending.push_back(PendingOutDatagram{
+                            sid, reply_addr, std::move(payload)});
+                        lsquic_conn_want_datagram_write(cctx_ptr->conn, 1);
+                    });
+                });
+            cctx->udp_targets[map_key] = target_stream;
+            spawn = true;
         }
-        if (ctx_->write_backlog.empty()) {
-            lsquic_stream_wantwrite(s, 0);
+
+        target_stream->push(std::move(complete->payload));
+        if (spawn) {
+            auto refs = cctx->impl->dispatch_refs;
+            auto mb = cctx->impl->mailbox;
+            Impl* impl_ptr = cctx->impl;
+            ServerConnCtx* cctx_ptr = cctx;
+            Handoff flow{refs->tag, cctx->user_email,
+                         Destination{complete->host, complete->port,
+                                     Transport::Udp},
+                         target_stream};
+            std::thread([refs, mb, impl_ptr, cctx_ptr, map_key, target_stream,
+                         flow = std::move(flow)]() mutable {
+                refs->outbound.dispatch_node(std::move(flow), refs->stats);
+                target_stream->close_input();
+                mb->post([impl_ptr, cctx_ptr, map_key, target_stream]() {
+                    if (impl_ptr->conns.count(cctx_ptr) == 0) return;
+                    auto fit = cctx_ptr->udp_targets.find(map_key);
+                    if (fit != cctx_ptr->udp_targets.end() &&
+                        fit->second == target_stream) {
+                        cctx_ptr->udp_targets.erase(fit);
+                    }
+                });
+            }).detach();
         }
     }
 
-    // Auth completion: validate and answer with the official status 233.
-    void finish_auth(lsquic_stream_t* s, StreamCtx* ctx_) {
-        std::string email;
-        {
-            std::lock_guard<std::mutex> lock(users_mutex);
-            auto it = credentials.find(ctx_->auth);
-            if (it != credentials.end()) email = it->second;
+    static ssize_t on_dg_write(lsquic_conn_t* c, void* buf, size_t sz) {
+        auto* cctx = reinterpret_cast<ServerConnCtx*>(lsquic_conn_get_ctx(c));
+        if (!cctx) {
+            lsquic_conn_want_datagram_write(c, 0);
+            return -1;
         }
-        struct HBuf {
-            unsigned off;
-            char buf[512];
-        } hbuf{};
-        hbuf.off = 0;
-        struct lsxpack_header arr[4];
-        auto set_ptr = [&hbuf](struct lsxpack_header* h, const char* name,
-                               const std::string& value) {
-            memcpy(hbuf.buf + hbuf.off, name, strlen(name));
-            memcpy(hbuf.buf + hbuf.off + strlen(name), value.data(), value.size());
-            lsxpack_header_set_offset2(h, hbuf.buf + hbuf.off, 0, strlen(name),
-                                       strlen(name), value.size());
-            hbuf.off += strlen(name) + value.size();
-        };
-        const char* status = email.empty() ? "404" : "233 HyOK";
-        set_ptr(&arr[0], ":status", status);
-        set_ptr(&arr[1], "hysteria-udp", allow_udp ? "true" : "false");
-        set_ptr(&arr[2], "hysteria-cc-rx", "0");
-        set_ptr(&arr[3], "hysteria-padding", "0");
-        struct lsquic_http_headers headers;
-        headers.count = 4;
-        headers.headers = arr;
-        if (lsquic_stream_send_headers(s, &headers, 1) != 0) {
+        while (cctx->dg_wire_frames.empty() && !cctx->dg_pending.empty()) {
+            PendingOutDatagram next = std::move(cctx->dg_pending.front());
+            cctx->dg_pending.pop_front();
+            uint16_t pid = cctx->next_packet_id++;
+            if (cctx->next_packet_id == 0) cctx->next_packet_id = 1;
+            slice_hy2_udp_datagram(next.session_id, pid, next.address,
+                                   next.payload.data(), next.payload.size(), sz,
+                                   cctx->dg_wire_frames);
+        }
+        if (cctx->dg_wire_frames.empty()) {
+            lsquic_conn_want_datagram_write(c, 0);
+            return -1;
+        }
+        if (cctx->dg_wire_frames.front().size() > sz) {
+            // Current packet has less room than planned; drop or wait for fresh packet.
+            cctx->dg_wire_frames.pop_front();
+            if (cctx->dg_wire_frames.empty() && cctx->dg_pending.empty()) {
+                lsquic_conn_want_datagram_write(c, 0);
+            }
+            return -1;
+        }
+        const auto& frame = cctx->dg_wire_frames.front();
+        size_t flen = frame.size();
+        std::memcpy(buf, frame.data(), flen);
+        cctx->dg_wire_frames.pop_front();
+        if (!cctx->dg_wire_frames.empty() || !cctx->dg_pending.empty()) {
+            lsquic_conn_want_datagram_write(c, 1);
+        } else {
+            lsquic_conn_want_datagram_write(c, 0);
+        }
+        return static_cast<ssize_t>(flen);
+    }
+
+    void respond_masquerade(lsquic_stream_t* s, const std::string& status_code) {
+        PackedHttpHeaders packed;
+        packed.add(":status", status_code);
+        packed.add("content-length", "0");
+        auto view = packed.view();
+        if (lsquic_stream_send_headers(s, &view, 1) != 0) {
             lsquic_stream_close(s);
             return;
         }
@@ -442,168 +1470,1272 @@ struct Hy2Inbound::Impl {
         lsquic_stream_shutdown(s, 1);
     }
 
-    // --- packets_out and event loop ---
-    static int send_packets(void* ctx, const struct lsquic_out_spec* specs,
-                            unsigned count) {
-        auto impl = static_cast<Impl*>(ctx);
-        int sent = 0;
-        for (unsigned i = 0; i < count; ++i) {
-            struct msghdr msg{};
-            msg.msg_name = const_cast<sockaddr*>(specs[i].dest_sa);
-            msg.msg_namelen = specs[i].dest_sa->sa_family == AF_INET
-                                  ? sizeof(sockaddr_in)
-                                  : sizeof(sockaddr_in6);
-            msg.msg_iov = specs[i].iov;
-            msg.msg_iovlen = specs[i].iovlen;
-            ssize_t n = ::sendmsg(impl->fd, &msg, 0);
-            if (n >= 0) ++sent;
+    void respond_auth(lsquic_stream_t* s, ServerStreamCtx* sctx) {
+        ServerConnCtx* cctx = sctx->conn_ctx;
+        bool ok = false;
+        if (cctx->authenticated) {
+            ok = cctx->is_auth_current();
+        } else {
+            auto matched =
+                authenticate_credential(sctx->hset->headers.hysteria_auth);
+            if (matched.has_value()) {
+                cctx->authenticated = true;
+                cctx->user_email = matched->email;
+                cctx->user_gen = matched->generation;
+                ok = true;
+            }
         }
-        return sent;
-    }
 
-    static SSL_CTX* get_ssl_ctx(void* /*peer_ctx*/, const sockaddr* /*local*/) {
-        return current()->ssl_ctx;
+        if (!ok) {
+            respond_masquerade(s, "404");
+            return;
+        }
+
+        std::string pad = random_ascii_padding(256, 512);
+        PackedHttpHeaders packed;
+        packed.add(":status", "233");
+        packed.add("hysteria-udp", allow_udp ? "true" : "false");
+        packed.add("hysteria-cc-rx", "auto");
+        packed.add("hysteria-padding", pad);
+        auto view = packed.view();
+        if (lsquic_stream_send_headers(s, &view, 1) != 0) {
+            lsquic_stream_close(s);
+            return;
+        }
+        lsquic_stream_flush(s);
+        lsquic_stream_shutdown(s, 1);
     }
 
     void event_loop() {
-        uint8_t buffer[64 * 1024];
-        while (!stopping.load()) {
-            sockaddr_in peer{};
-            socklen_t peer_len = sizeof peer;
-            ssize_t n = ::recvfrom(fd, buffer, sizeof buffer, 0,
-                                   reinterpret_cast<sockaddr*>(&peer), &peer_len);
-            if (n > 0) {
-                lsquic_engine_packet_in(engine, buffer, size_t(n),
-                                        reinterpret_cast<sockaddr*>(&bind_addr),
-                                        reinterpret_cast<sockaddr*>(&peer), nullptr, 0);
-            }
+        uint8_t rx_buf[64 * 1024];
+        while (!stopping.load(std::memory_order_acquire)) {
+            drain_tasks();
             lsquic_engine_process_conns(engine);
+            if (lsquic_engine_has_unsent_packets(engine)) {
+                lsquic_engine_send_unsent_packets(engine);
+            }
+            if (stopping.load(std::memory_order_acquire)) break;
+
+            int diff_us = 0;
+            int wait_ms = 50;
+            if (lsquic_engine_earliest_adv_tick(engine, &diff_us)) {
+                if (diff_us <= 0) {
+                    wait_ms = 0;
+                } else {
+                    wait_ms = std::min(50, (diff_us + 999) / 1000);
+                }
+            }
+
+            struct pollfd pfds[2] = {
+                {fd, POLLIN, 0},
+                {wake_pipe[0], POLLIN, 0},
+            };
+            int pr = ::poll(pfds, 2, wait_ms);
+            if (pr <= 0) continue;
+
+            if (pfds[1].revents & POLLIN) {
+                uint8_t drain[64];
+                while (::read(wake_pipe[0], drain, sizeof(drain)) > 0) {}
+                mailbox->clear_armed();
+            }
+            if (pfds[0].revents & POLLIN) {
+                for (int batch = 0; batch < 32; ++batch) {
+                    sockaddr_storage peer{};
+                    socklen_t peer_len = sizeof(peer);
+                    ssize_t n = ::recvfrom(
+                        fd, rx_buf, sizeof(rx_buf), 0,
+                        reinterpret_cast<sockaddr*>(&peer), &peer_len);
+                    if (n <= 0) break;
+                    const uint8_t* pkt_ptr = rx_buf;
+                    size_t pkt_len = static_cast<size_t>(n);
+                    if (salamander.enabled()) {
+                        if (!salamander.decode_in_place(rx_buf, pkt_len, pkt_ptr,
+                                                        pkt_len)) {
+                            continue;
+                        }
+                    }
+                    lsquic_engine_packet_in(
+                        engine, pkt_ptr, pkt_len,
+                        reinterpret_cast<const sockaddr*>(&bind_addr),
+                        reinterpret_cast<const sockaddr*>(&peer),
+                        /*peer_ctx=*/this, 0);
+                }
+            }
         }
+
+        // Shutdown all remaining connections on the engine thread before exit.
+        drain_tasks();
+        std::vector<lsquic_conn_t*> live_conns;
+        for (ServerConnCtx* cctx : conns) {
+            if (cctx && cctx->conn) live_conns.push_back(cctx->conn);
+        }
+        for (lsquic_conn_t* c : live_conns) {
+            lsquic_conn_close(c);
+        }
+        lsquic_engine_process_conns(engine);
     }
 };
-
-Hy2Inbound::Impl* Hy2Inbound::Impl::current_impl = nullptr;
 
 Hy2Inbound::Hy2Inbound(std::string tag, Outbound& outbound, Stats& stats)
     : impl_(std::make_unique<Impl>(std::move(tag), outbound, stats)) {}
 
 Hy2Inbound::~Hy2Inbound() {
-    impl_->stopping.store(true);
-    if (impl_->fd >= 0) {
-        ::shutdown(impl_->fd, SHUT_RDWR);
-        ::close(impl_->fd);
+    impl_->stopping.store(true, std::memory_order_release);
+    impl_->mailbox->wake();
+    if (impl_->event_thread.joinable()) {
+        impl_->event_thread.join();
     }
-    if (impl_->event_thread.joinable()) impl_->event_thread.join();
-    if (impl_->engine) lsquic_engine_destroy(impl_->engine);
-    if (impl_->ssl_ctx) SSL_CTX_free(impl_->ssl_ctx);
+    impl_->mailbox->shutdown();
+    if (impl_->engine) {
+        lsquic_engine_destroy(impl_->engine);
+        impl_->engine = nullptr;
+    }
+    impl_->dispatch_refs->wait_tcp_drained();
+    if (impl_->fd >= 0) {
+        ::close(impl_->fd);
+        impl_->fd = -1;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (impl_->wake_pipe[i] >= 0) {
+            ::close(impl_->wake_pipe[i]);
+            impl_->wake_pipe[i] = -1;
+        }
+    }
+    if (impl_->ssl_ctx) {
+        SSL_CTX_free(impl_->ssl_ctx);
+        impl_->ssl_ctx = nullptr;
+    }
+}
+
+void Hy2Inbound::set_obfs_password(std::string obfs_password) {
+    impl_->salamander.set_password(std::move(obfs_password));
 }
 
 bool Hy2Inbound::add_user(const Hy2Account& account) {
     if (account.email.empty() || account.password.empty()) return false;
     std::lock_guard<std::mutex> lock(impl_->users_mutex);
-    for (auto it = impl_->credentials.begin(); it != impl_->credentials.end();) {
-        it = (it->second == account.email) ? impl_->credentials.erase(it) : std::next(it);
+    for (const auto& [email_k, existing] : impl_->users) {
+        if (email_k != account.email &&
+            constant_time_eq(existing.password, account.password)) {
+            return false;
+        }
     }
-    impl_->credentials[account.password] = account.email;
+    impl_->users[account.email] = StoredHy2User{
+        account.email, account.password, std::make_shared<int>(1)};
     return true;
 }
 
 bool Hy2Inbound::remove_user(const std::string& email) {
     std::lock_guard<std::mutex> lock(impl_->users_mutex);
-    bool removed = false;
-    for (auto it = impl_->credentials.begin(); it != impl_->credentials.end();) {
-        if (it->second == email) {
-            it = impl_->credentials.erase(it);
-            removed = true;
-        } else {
-            ++it;
-        }
-    }
-    return removed;
+    return impl_->users.erase(email) > 0;
 }
 
 bool Hy2Inbound::listen(const std::string& address, uint16_t port,
                         const std::string& cert_pem, const std::string& key_pem,
                         bool allow_udp) {
-    impl_->port = port;
     impl_->allow_udp = allow_udp;
 
-    // TLS identity.
+    int family = 0;
+    if (!parse_sockaddr(address, port, impl_->bind_addr, impl_->bind_addr_len,
+                        family)) {
+        return false;
+    }
+
     impl_->ssl_ctx = SSL_CTX_new(TLS_server_method());
     if (!impl_->ssl_ctx) return false;
     SSL_CTX_set_min_proto_version(impl_->ssl_ctx, TLS1_3_VERSION);
     SSL_CTX_set_max_proto_version(impl_->ssl_ctx, TLS1_3_VERSION);
-    SSL_CTX_set_alpn_select_cb(impl_->ssl_ctx, select_alpn, nullptr);
+    SSL_CTX_set_alpn_select_cb(impl_->ssl_ctx, select_alpn_h3, nullptr);
+
     BIO* cert_bio = ::BIO_new_mem_buf(cert_pem.data(), int(cert_pem.size()));
-    X509* certificate = PEM_read_bio_X509(cert_bio, nullptr, nullptr, nullptr);
+    if (!cert_bio) return false;
+    X509* leaf = PEM_read_bio_X509(cert_bio, nullptr, nullptr, nullptr);
+    if (!leaf || SSL_CTX_use_certificate(impl_->ssl_ctx, leaf) != 1) {
+        if (leaf) X509_free(leaf);
+        ::BIO_free(cert_bio);
+        return false;
+    }
+    X509_free(leaf);
+    while (X509* chain_cert =
+               PEM_read_bio_X509(cert_bio, nullptr, nullptr, nullptr)) {
+        SSL_CTX_add0_chain_cert(impl_->ssl_ctx, chain_cert);
+    }
+    ERR_clear_error();
     ::BIO_free(cert_bio);
-    if (!certificate || SSL_CTX_use_certificate(impl_->ssl_ctx, certificate) != 1) {
-        if (certificate) X509_free(certificate);
-        return false;
-    }
-    X509_free(certificate);
+
     BIO* key_bio = ::BIO_new_mem_buf(key_pem.data(), int(key_pem.size()));
-    EVP_PKEY* key = PEM_read_bio_PrivateKey(key_bio, nullptr, nullptr, nullptr);
+    if (!key_bio) return false;
+    EVP_PKEY* pkey =
+        PEM_read_bio_PrivateKey(key_bio, nullptr, nullptr, nullptr);
     ::BIO_free(key_bio);
-    if (!key || SSL_CTX_use_PrivateKey(impl_->ssl_ctx, key) != 1) {
-        if (key) EVP_PKEY_free(key);
+    if (!pkey || SSL_CTX_use_PrivateKey(impl_->ssl_ctx, pkey) != 1) {
+        if (pkey) EVP_PKEY_free(pkey);
         return false;
     }
-    EVP_PKEY_free(key);
+    EVP_PKEY_free(pkey);
 
-    // UDP socket.
-    impl_->fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (::pipe(impl_->wake_pipe) != 0) return false;
+    set_nonblocking(impl_->wake_pipe[0]);
+    set_nonblocking(impl_->wake_pipe[1]);
+    impl_->mailbox->attach_pipe(impl_->wake_pipe[1]);
+
+    impl_->fd = ::socket(family, SOCK_DGRAM, 0);
     if (impl_->fd < 0) return false;
+    int yes = 1;
+    ::setsockopt(impl_->fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    if (family == AF_INET6) {
+        int v6only = 1;
+        if (::setsockopt(impl_->fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only,
+                         sizeof(v6only)) < 0) {
+            return false;
+        }
+    }
+    set_nosigpipe(impl_->fd);
+    set_nonblocking(impl_->fd);
     int rcv = 8 * 1024 * 1024;
-    ::setsockopt(impl_->fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof rcv);
+    ::setsockopt(impl_->fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
     int snd = 8 * 1024 * 1024;
-    ::setsockopt(impl_->fd, SOL_SOCKET, SO_SNDBUF, &snd, sizeof snd);
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    if (::inet_pton(AF_INET, address.c_str(), &addr.sin_addr) != 1 ||
-        ::bind(impl_->fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) < 0) {
+    ::setsockopt(impl_->fd, SOL_SOCKET, SO_SNDBUF, &snd, sizeof(snd));
+
+    if (::bind(impl_->fd, reinterpret_cast<const sockaddr*>(&impl_->bind_addr),
+               impl_->bind_addr_len) < 0) {
         return false;
     }
-    impl_->bind_addr = addr;
 
-    // lsquic engine.
-    if (lsquic_global_init(LSQUIC_GLOBAL_SERVER) != 0) return false;
-    struct lsquic_engine_settings settings;
+    ensure_lsquic_global_init();
+
+    struct lsquic_engine_settings settings{};
     lsquic_engine_init_settings(&settings, LSENG_HTTP_SERVER);
-    settings.es_datagrams = 1;  // unreliable datagram extension for UDP relay
+    settings.es_datagrams = 1;
+    settings.es_ext_http_prio = 0;
+    settings.es_init_max_streams_bidi = 256;
+    settings.es_init_max_data = 16 * 1024 * 1024;
+    settings.es_init_max_stream_data_bidi_remote = 4 * 1024 * 1024;
+    settings.es_init_max_stream_data_bidi_local = 4 * 1024 * 1024;
     settings.es_ua = "kerlico/hy2";
 
-    static const struct lsquic_hset_if hset_if = {
-        hsi_create, hsi_prepare, hsi_process_header, hsi_discard, {},
-    };
+    static const struct lsquic_stream_if kServerStreamIf = [] {
+        struct lsquic_stream_if sif{};
+        sif.on_new_conn = Impl::on_new_conn;
+        sif.on_conn_closed = Impl::on_conn_closed;
+        sif.on_new_stream = Impl::on_new_stream;
+        sif.on_read = Impl::on_read;
+        sif.on_write = Impl::on_write;
+        sif.on_close = Impl::on_close;
+        sif.on_dg_write = Impl::on_dg_write;
+        sif.on_datagram = Impl::on_datagram;
+        sif.on_reset = Impl::on_reset;
+        return sif;
+    }();
 
-    static struct lsquic_stream_if stream_if;
-    stream_if.on_new_conn = Impl::on_new_conn;
-    stream_if.on_conn_closed = Impl::on_conn_closed;
-    stream_if.on_new_stream = Impl::on_new_stream;
-    stream_if.on_read = Impl::on_read;
-    stream_if.on_write = Impl::on_write;
-    stream_if.on_close = Impl::on_close;
-    stream_if.on_datagram = Impl::on_datagram;
-
-    struct lsquic_engine_api api = {};
+    struct lsquic_engine_api api{};
     api.ea_settings = &settings;
-    api.ea_stream_if = &stream_if;
+    api.ea_stream_if = &kServerStreamIf;
     api.ea_stream_if_ctx = impl_.get();
     api.ea_packets_out = Impl::send_packets;
     api.ea_packets_out_ctx = impl_.get();
-    api.ea_hsi_if = &hset_if;
+    api.ea_hsi_if = &kHy2HsetIf;
     api.ea_hsi_ctx = impl_.get();
     api.ea_get_ssl_ctx = Impl::get_ssl_ctx;
 
     impl_->engine = lsquic_engine_new(LSENG_HTTP_SERVER, &api);
     if (!impl_->engine) return false;
 
-    Impl::current_impl = impl_.get();
-
     impl_->event_thread = std::thread([this]() { impl_->event_loop(); });
     return true;
+}
+
+// ====================================================== make_hy2_landing ===
+
+namespace {
+
+bool parse_hysteria_udp_header(const std::string& val) {
+    std::string low = ascii_lower(val);
+    return low == "true" || low == "1" || low == "t";
+}
+
+class Hy2ClientSession : public std::enable_shared_from_this<Hy2ClientSession> {
+public:
+    struct UdpAssocQueue {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::deque<std::vector<uint8_t>> packets;
+        bool closed{false};
+    };
+
+    Hy2ClientSession(Hy2LandingConfig cfg, sockaddr_storage peer_sa, int family)
+        : cfg_(std::move(cfg)),
+          peer_sa_(peer_sa),
+          family_(family),
+          salamander_(cfg_.obfs_password) {}
+
+    ~Hy2ClientSession() {
+        shutdown_session();
+        if (event_thread_.joinable()) {
+            if (event_thread_.get_id() == std::this_thread::get_id()) {
+                event_thread_.detach();
+            } else {
+                event_thread_.join();
+            }
+        }
+        mailbox_->shutdown();
+        if (engine_) {
+            lsquic_engine_destroy(engine_);
+            engine_ = nullptr;
+        }
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (wake_pipe_[i] >= 0) {
+                ::close(wake_pipe_[i]);
+                wake_pipe_[i] = -1;
+            }
+        }
+        if (ssl_ctx_) {
+            SSL_CTX_free(ssl_ctx_);
+            ssl_ctx_ = nullptr;
+        }
+    }
+
+    bool connect_and_authenticate() {
+        ssl_ctx_ = SSL_CTX_new(TLS_client_method());
+        if (!ssl_ctx_) return false;
+        SSL_CTX_set_min_proto_version(ssl_ctx_, TLS1_3_VERSION);
+        SSL_CTX_set_max_proto_version(ssl_ctx_, TLS1_3_VERSION);
+        if (SSL_CTX_set_alpn_protos(ssl_ctx_, kH3Alpn, sizeof(kH3Alpn) - 1) !=
+            0) {
+            return false;
+        }
+
+        std::string sni = cfg_.server_name.empty()
+                              ? strip_brackets(cfg_.address)
+                              : strip_brackets(cfg_.server_name);
+        if (sni.empty()) return false;
+
+        if (cfg_.insecure) {
+            SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_NONE, nullptr);
+        } else {
+            SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_PEER, nullptr);
+            if (!cfg_.ca_pem.empty()) {
+                X509_STORE* store = SSL_CTX_get_cert_store(ssl_ctx_);
+                if (!store) return false;
+                BIO* bio = ::BIO_new_mem_buf(cfg_.ca_pem.data(),
+                                             int(cfg_.ca_pem.size()));
+                if (!bio) return false;
+                int loaded = 0;
+                while (X509* ca =
+                           PEM_read_bio_X509(bio, nullptr, nullptr, nullptr)) {
+                    if (X509_STORE_add_cert(store, ca) == 1) ++loaded;
+                    X509_free(ca);
+                }
+                ERR_clear_error();
+                ::BIO_free(bio);
+                if (loaded == 0) return false;
+            } else {
+                SSL_CTX_set_default_verify_paths(ssl_ctx_);
+            }
+            X509_VERIFY_PARAM* vpm = SSL_CTX_get0_param(ssl_ctx_);
+            if (vpm) {
+                if (dns_wire::ip_literal_family(sni) != 0) {
+                    if (X509_VERIFY_PARAM_set1_ip_asc(vpm, sni.c_str()) != 1) {
+                        return false;
+                    }
+                } else {
+                    if (X509_VERIFY_PARAM_set1_host(vpm, sni.c_str(),
+                                                    sni.size()) != 1) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        if (::pipe(wake_pipe_) != 0) return false;
+        set_nonblocking(wake_pipe_[0]);
+        set_nonblocking(wake_pipe_[1]);
+        mailbox_->attach_pipe(wake_pipe_[1]);
+
+        fd_ = ::socket(family_, SOCK_DGRAM, 0);
+        if (fd_ < 0) return false;
+        if (family_ == AF_INET6) {
+            int v6only = 1;
+            ::setsockopt(fd_, IPPROTO_IPV6, IPV6_V6ONLY, &v6only,
+                         sizeof(v6only));
+        }
+        set_nosigpipe(fd_);
+        set_nonblocking(fd_);
+        int rcv = 4 * 1024 * 1024;
+        ::setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+        int snd = 4 * 1024 * 1024;
+        ::setsockopt(fd_, SOL_SOCKET, SO_SNDBUF, &snd, sizeof(snd));
+
+        std::memset(&local_sa_, 0, sizeof(local_sa_));
+        if (family_ == AF_INET) {
+            auto* sin = reinterpret_cast<sockaddr_in*>(&local_sa_);
+            sin->sin_family = AF_INET;
+            sin->sin_addr.s_addr = htonl(INADDR_ANY);
+            sin->sin_port = 0;
+            local_sa_len_ = sizeof(sockaddr_in);
+        } else {
+            auto* sin6 = reinterpret_cast<sockaddr_in6*>(&local_sa_);
+            sin6->sin6_family = AF_INET6;
+            sin6->sin6_addr = in6addr_any;
+            sin6->sin6_port = 0;
+            local_sa_len_ = sizeof(sockaddr_in6);
+        }
+        if (::bind(fd_, reinterpret_cast<const sockaddr*>(&local_sa_),
+                   local_sa_len_) < 0) {
+            return false;
+        }
+        socklen_t got_len = sizeof(local_sa_);
+        if (::getsockname(fd_, reinterpret_cast<sockaddr*>(&local_sa_),
+                          &got_len) == 0) {
+            local_sa_len_ = got_len;
+        }
+
+        ensure_lsquic_global_init();
+
+        struct lsquic_engine_settings settings{};
+        lsquic_engine_init_settings(&settings, LSENG_HTTP);
+        settings.es_datagrams = 1;
+        settings.es_ext_http_prio = 0;
+        settings.es_handshake_to = 5 * 1000 * 1000;
+        settings.es_init_max_streams_bidi = 256;
+        settings.es_init_max_data = 16 * 1024 * 1024;
+        settings.es_init_max_stream_data_bidi_local = 6 * 1024 * 1024;
+        settings.es_init_max_stream_data_bidi_remote = 4 * 1024 * 1024;
+        settings.es_ping_period = 15;
+        settings.es_ping_without_streams = 1;
+        settings.es_ua = "kerlico/hy2";
+
+        static const struct lsquic_stream_if kClientStreamIf = [] {
+            struct lsquic_stream_if sif{};
+            sif.on_new_conn = Hy2ClientSession::on_new_conn;
+            sif.on_conn_closed = Hy2ClientSession::on_conn_closed;
+            sif.on_new_stream = Hy2ClientSession::on_new_stream;
+            sif.on_read = Hy2ClientSession::on_read;
+            sif.on_write = Hy2ClientSession::on_write;
+            sif.on_close = Hy2ClientSession::on_close;
+            sif.on_dg_write = Hy2ClientSession::on_dg_write;
+            sif.on_datagram = Hy2ClientSession::on_datagram;
+            sif.on_hsk_done = Hy2ClientSession::on_hsk_done;
+            sif.on_reset = Hy2ClientSession::on_reset;
+            return sif;
+        }();
+
+        struct lsquic_engine_api api{};
+        api.ea_settings = &settings;
+        api.ea_stream_if = &kClientStreamIf;
+        api.ea_stream_if_ctx = this;
+        api.ea_packets_out = Hy2ClientSession::send_packets;
+        api.ea_packets_out_ctx = this;
+        api.ea_hsi_if = &kHy2HsetIf;
+        api.ea_hsi_ctx = this;
+        api.ea_get_ssl_ctx = Hy2ClientSession::get_ssl_ctx;
+
+        engine_ = lsquic_engine_new(LSENG_HTTP, &api);
+        if (!engine_) return false;
+
+        lsquic_conn_t* c = lsquic_engine_connect(
+            engine_, LSQVER_I001,
+            reinterpret_cast<const sockaddr*>(&local_sa_),
+            reinterpret_cast<const sockaddr*>(&peer_sa_),
+            /*peer_ctx=*/this,
+            /*conn_ctx=*/reinterpret_cast<lsquic_conn_ctx_t*>(this),
+            sni.c_str(), /*base_plpmtu=*/0, nullptr, 0, nullptr, 0);
+        if (!c) return false;
+        lsquic_engine_process_conns(engine_);
+
+        event_thread_ = std::thread([this]() { event_loop(); });
+
+        std::unique_lock<std::mutex> lock(state_mutex_);
+        bool done = auth_cv_.wait_for(lock, kHandshakeTimeout, [&] {
+            return auth_finished_ || conn_closed_;
+        });
+        if (!done || !auth_ok_ || conn_closed_) {
+            lock.unlock();
+            shutdown_session();
+            return false;
+        }
+        return true;
+    }
+
+    bool is_healthy() const {
+        return alive_.load(std::memory_order_acquire) &&
+               !conn_closed_atomic_.load(std::memory_order_acquire);
+    }
+
+    bool peer_allows_udp() const {
+        return udp_enabled_.load(std::memory_order_acquire);
+    }
+
+    std::shared_ptr<QuicTcpBridge> open_tcp_stream(const std::string& host,
+                                                   uint16_t port) {
+        if (!is_healthy()) return nullptr;
+        auto req_frame = encode_tcp_request(host, port);
+        if (!req_frame.has_value()) return nullptr;
+
+        auto bridge = std::make_shared<QuicTcpBridge>();
+        bridge->tx_buf.insert(bridge->tx_buf.end(), req_frame->begin(),
+                              req_frame->end());
+
+        post_task([this, bridge]() {
+            if (conn_closed_ || !conn_) {
+                bridge->mark_engine_closed();
+                return;
+            }
+            pending_tcp_bridges_.push_back(bridge);
+            lsquic_conn_make_stream(conn_);
+        });
+
+        std::unique_lock<std::mutex> lock(bridge->mutex);
+        bool got = bridge->rx_cv.wait_for(lock, kHandshakeTimeout, [&] {
+            return bridge->resp_ready || bridge->engine_closed ||
+                   bridge->remote_eof;
+        });
+        if (!got || !bridge->resp_ok) {
+            lock.unlock();
+            bridge->request_fin();
+            return nullptr;
+        }
+        return bridge;
+    }
+
+    std::pair<uint32_t, std::shared_ptr<UdpAssocQueue>> open_udp_association() {
+        if (!is_healthy() || !peer_allows_udp()) return {0, nullptr};
+        uint32_t sid =
+            next_udp_session_id_.fetch_add(1, std::memory_order_relaxed);
+        if (sid == 0) {
+            sid = next_udp_session_id_.fetch_add(1, std::memory_order_relaxed);
+        }
+        auto q = std::make_shared<UdpAssocQueue>();
+        {
+            std::lock_guard<std::mutex> lock(udp_mutex_);
+            udp_assocs_[sid] = q;
+        }
+        return {sid, q};
+    }
+
+    void close_udp_association(uint32_t sid) {
+        std::shared_ptr<UdpAssocQueue> q;
+        {
+            std::lock_guard<std::mutex> lock(udp_mutex_);
+            auto it = udp_assocs_.find(sid);
+            if (it != udp_assocs_.end()) {
+                q = it->second;
+                udp_assocs_.erase(it);
+            }
+        }
+        if (q) {
+            {
+                std::lock_guard<std::mutex> lock(q->mutex);
+                q->closed = true;
+            }
+            q->cv.notify_all();
+        }
+    }
+
+    bool send_udp_datagram(uint32_t sid, const std::string& address,
+                           const uint8_t* data, size_t len) {
+        if (!is_healthy() || len > kMaxUdpPayload) return false;
+        std::vector<uint8_t> copy(data, data + len);
+        post_task([this, sid, address, payload = std::move(copy)]() mutable {
+            if (conn_closed_ || !conn_) return;
+            if (dg_pending_.size() >= 512) return;
+            dg_pending_.push_back(
+                PendingOutDatagram{sid, address, std::move(payload)});
+            lsquic_conn_want_datagram_write(conn_, 1);
+        });
+        return true;
+    }
+
+    void shutdown_session() {
+        if (!alive_.exchange(false, std::memory_order_acq_rel)) return;
+        wake_loop();
+    }
+
+private:
+    struct ClientStreamCtx {
+        Hy2ClientSession* self{nullptr};
+        bool is_auth{false};
+        bool auth_headers_sent{false};
+        bool auth_headers_recvd{false};
+        bool resp_parsed{false};
+        bool fin_sent{false};
+        std::vector<uint8_t> resp_buf;
+        std::shared_ptr<QuicTcpBridge> bridge;
+    };
+
+    void wake_loop() { mailbox_->wake(); }
+
+    void post_task(std::function<void()> fn) {
+        mailbox_->post(std::move(fn));
+    }
+
+    void drain_tasks() { mailbox_->drain(); }
+
+    void fail_and_wake_all() {
+        conn_closed_atomic_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            conn_closed_ = true;
+        }
+        auth_cv_.notify_all();
+
+        for (auto& br : pending_tcp_bridges_) {
+            if (br) br->mark_engine_closed();
+        }
+        pending_tcp_bridges_.clear();
+
+        for (auto& br : active_tcp_bridges_) {
+            if (br) br->mark_engine_closed();
+        }
+        active_tcp_bridges_.clear();
+
+        std::vector<std::shared_ptr<UdpAssocQueue>> qs;
+        {
+            std::lock_guard<std::mutex> lock(udp_mutex_);
+            for (auto& [_, q] : udp_assocs_) qs.push_back(q);
+            udp_assocs_.clear();
+        }
+        for (auto& q : qs) {
+            {
+                std::lock_guard<std::mutex> lock(q->mutex);
+                q->closed = true;
+            }
+            q->cv.notify_all();
+        }
+    }
+
+    // --- lsquic client callbacks ---
+
+    static SSL_CTX* get_ssl_ctx(void* peer_ctx, const sockaddr* /*local*/) {
+        auto* self = static_cast<Hy2ClientSession*>(peer_ctx);
+        return self ? self->ssl_ctx_ : nullptr;
+    }
+
+    static int send_packets(void* ctx, const struct lsquic_out_spec* specs,
+                            unsigned count) {
+        auto* self = static_cast<Hy2ClientSession*>(ctx);
+        int sent = 0;
+        std::vector<uint8_t> obfs_buf;
+        for (unsigned i = 0; i < count; ++i) {
+            socklen_t namelen = (specs[i].dest_sa->sa_family == AF_INET)
+                                    ? sizeof(sockaddr_in)
+                                    : sizeof(sockaddr_in6);
+            ssize_t n = -1;
+            if (self->salamander_.enabled()) {
+                self->salamander_.encode_iov(specs[i].iov, specs[i].iovlen,
+                                             obfs_buf);
+                n = ::sendto(self->fd_, obfs_buf.data(), obfs_buf.size(), 0,
+                             specs[i].dest_sa, namelen);
+            } else {
+                struct msghdr msg{};
+                msg.msg_name = const_cast<sockaddr*>(specs[i].dest_sa);
+                msg.msg_namelen = namelen;
+                msg.msg_iov = specs[i].iov;
+                msg.msg_iovlen = static_cast<int>(specs[i].iovlen);
+                n = ::sendmsg(self->fd_, &msg, 0);
+            }
+            if (n >= 0) {
+                ++sent;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            } else {
+                return -1;
+            }
+        }
+        return sent;
+    }
+
+    static lsquic_conn_ctx_t* on_new_conn(void* stream_if_ctx,
+                                          lsquic_conn_t* c) {
+        auto* self = static_cast<Hy2ClientSession*>(stream_if_ctx);
+        self->conn_ = c;
+        lsquic_conn_make_stream(c);  // initiate /auth stream
+        return reinterpret_cast<lsquic_conn_ctx_t*>(self);
+    }
+
+    static void on_hsk_done(lsquic_conn_t* c, enum lsquic_hsk_status status) {
+        auto* self =
+            reinterpret_cast<Hy2ClientSession*>(lsquic_conn_get_ctx(c));
+        if (!self) return;
+        if (status != LSQ_HSK_OK && status != LSQ_HSK_RESUMED_OK) {
+            self->fail_and_wake_all();
+        }
+    }
+
+    static void on_conn_closed(lsquic_conn_t* c) {
+        auto* self =
+            reinterpret_cast<Hy2ClientSession*>(lsquic_conn_get_ctx(c));
+        if (!self) return;
+        lsquic_conn_set_ctx(c, nullptr);
+        self->conn_ = nullptr;
+        self->fail_and_wake_all();
+    }
+
+    static lsquic_stream_ctx_t* on_new_stream(void* stream_if_ctx,
+                                              lsquic_stream_t* s) {
+        auto* self = static_cast<Hy2ClientSession*>(stream_if_ctx);
+        if (!s) {
+            if (!self->pending_tcp_bridges_.empty()) {
+                auto br = std::move(self->pending_tcp_bridges_.front());
+                self->pending_tcp_bridges_.pop_front();
+                if (br) br->mark_engine_closed();
+            }
+            return nullptr;
+        }
+
+        auto* sctx = new ClientStreamCtx();
+        sctx->self = self;
+        if (!self->auth_stream_opened_) {
+            self->auth_stream_opened_ = true;
+            sctx->is_auth = true;
+            lsquic_stream_wantwrite(s, 1);
+            lsquic_stream_wantread(s, 1);
+            return reinterpret_cast<lsquic_stream_ctx_t*>(sctx);
+        }
+
+        hy2_lsquic_stream_make_raw(s);
+        sctx->is_auth = false;
+        if (self->pending_tcp_bridges_.empty()) {
+            delete sctx;
+            lsquic_stream_close(s);
+            return nullptr;
+        }
+
+        auto bridge = std::move(self->pending_tcp_bridges_.front());
+        self->pending_tcp_bridges_.pop_front();
+        sctx->bridge = bridge;
+        self->active_tcp_bridges_.insert(bridge);
+
+        std::weak_ptr<QuicTcpBridge> weak_br = bridge;
+        auto mb = self->mailbox_;
+        {
+            std::lock_guard<std::mutex> lock(bridge->mutex);
+            bridge->stream = s;
+            bridge->wake_write = [mb, weak_br]() {
+                mb->post([weak_br]() {
+                    if (auto br = weak_br.lock()) {
+                        lsquic_stream_t* st = nullptr;
+                        {
+                            std::lock_guard<std::mutex> l(br->mutex);
+                            st = br->stream;
+                        }
+                        if (st) lsquic_stream_wantwrite(st, 1);
+                    }
+                });
+            };
+        }
+        lsquic_stream_wantwrite(s, 1);
+        lsquic_stream_wantread(s, 1);
+        return reinterpret_cast<lsquic_stream_ctx_t*>(sctx);
+    }
+
+    static void on_write(lsquic_stream_t* s, lsquic_stream_ctx_t* h) {
+        auto* sctx = reinterpret_cast<ClientStreamCtx*>(h);
+        if (!sctx || !sctx->self) {
+            lsquic_stream_wantwrite(s, 0);
+            return;
+        }
+        if (sctx->is_auth) {
+            if (!sctx->auth_headers_sent) {
+                sctx->auth_headers_sent = true;
+                std::string pad = random_ascii_padding(256, 512);
+                PackedHttpHeaders packed;
+                packed.add(":method", "POST");
+                packed.add(":scheme", "https");
+                packed.add(":authority", "hysteria");
+                packed.add(":path", "/auth");
+                packed.add("hysteria-auth", sctx->self->cfg_.password);
+                packed.add("hysteria-cc-rx", "0");
+                packed.add("hysteria-padding", pad);
+                auto view = packed.view();
+                if (lsquic_stream_send_headers(s, &view, 1) != 0) {
+                    lsquic_stream_close(s);
+                    sctx->self->fail_and_wake_all();
+                    return;
+                }
+                lsquic_stream_flush(s);
+                lsquic_stream_shutdown(s, 1);
+            }
+            lsquic_stream_wantwrite(s, 0);
+            return;
+        }
+
+        if (sctx->bridge) {
+            flush_bridge_on_engine(s, sctx->bridge, sctx->fin_sent);
+        } else {
+            lsquic_stream_wantwrite(s, 0);
+        }
+    }
+
+    static void on_read(lsquic_stream_t* s, lsquic_stream_ctx_t* h) {
+        auto* sctx = reinterpret_cast<ClientStreamCtx*>(h);
+        if (!sctx || !sctx->self) {
+            lsquic_stream_close(s);
+            return;
+        }
+
+        if (sctx->is_auth) {
+            if (!sctx->auth_headers_recvd) {
+                auto* hset = static_cast<HeaderSet*>(lsquic_stream_get_hset(s));
+                if (hset) {
+                    sctx->auth_headers_recvd = true;
+                    const std::string& st = hset->headers.status;
+                    bool status_233 =
+                        (st == "233" || st.rfind("233 ", 0) == 0);
+                    bool udp_ok =
+                        parse_hysteria_udp_header(hset->headers.hysteria_udp);
+                    hsi_discard(hset);
+
+                    sctx->self->udp_enabled_.store(udp_ok,
+                                                   std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> lock(
+                            sctx->self->state_mutex_);
+                        sctx->self->auth_ok_ = status_233;
+                        sctx->self->auth_finished_ = true;
+                    }
+                    sctx->self->auth_cv_.notify_all();
+                }
+            }
+            uint8_t discard[4096];
+            ssize_t n = lsquic_stream_read(s, discard, sizeof(discard));
+            if (n == 0 || (n < 0 && errno != EWOULDBLOCK && errno != EAGAIN)) {
+                if (!sctx->auth_headers_recvd) {
+                    {
+                        std::lock_guard<std::mutex> lock(
+                            sctx->self->state_mutex_);
+                        sctx->self->auth_ok_ = false;
+                        sctx->self->auth_finished_ = true;
+                    }
+                    sctx->self->auth_cv_.notify_all();
+                }
+                lsquic_stream_close(s);
+            }
+            return;
+        }
+
+        // Raw 0x401 TCP proxy stream:
+        uint8_t buf[32 * 1024];
+        ssize_t n = lsquic_stream_read(s, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EWOULDBLOCK || errno == EAGAIN) return;
+            if (sctx->bridge) sctx->bridge->mark_remote_eof(true);
+            lsquic_stream_close(s);
+            return;
+        }
+        if (n == 0) {
+            lsquic_stream_wantread(s, 0);
+            lsquic_stream_shutdown(s, 0);
+            if (sctx->bridge) sctx->bridge->mark_remote_eof(false);
+            return;
+        }
+
+        if (sctx->resp_parsed) {
+            if (sctx->bridge) {
+                sctx->bridge->push_rx(buf, static_cast<size_t>(n));
+            }
+            return;
+        }
+
+        sctx->resp_buf.insert(sctx->resp_buf.end(), buf, buf + n);
+        bool ok = false;
+        std::string msg;
+        size_t consumed = 0;
+        FrameParse fp =
+            try_parse_tcp_response(sctx->resp_buf, ok, msg, consumed);
+        if (fp == FrameParse::NeedMore) {
+            if (sctx->resp_buf.size() > kMaxMessageLen + kMaxPaddingLen + 32) {
+                if (sctx->bridge) sctx->bridge->mark_remote_eof(true);
+                lsquic_stream_close(s);
+            }
+            return;
+        }
+        if (fp == FrameParse::Invalid || !ok) {
+            if (sctx->bridge) {
+                {
+                    std::lock_guard<std::mutex> lock(sctx->bridge->mutex);
+                    sctx->bridge->resp_ready = true;
+                    sctx->bridge->resp_ok = false;
+                }
+                sctx->bridge->rx_cv.notify_all();
+            }
+            lsquic_stream_close(s);
+            return;
+        }
+
+        sctx->resp_parsed = true;
+        if (sctx->bridge) {
+            {
+                std::lock_guard<std::mutex> lock(sctx->bridge->mutex);
+                sctx->bridge->resp_ready = true;
+                sctx->bridge->resp_ok = true;
+                if (consumed < sctx->resp_buf.size()) {
+                    sctx->bridge->rx_pipe.insert(
+                        sctx->bridge->rx_pipe.end(),
+                        sctx->resp_buf.begin() + static_cast<long>(consumed),
+                        sctx->resp_buf.end());
+                }
+            }
+            sctx->bridge->rx_cv.notify_all();
+        }
+        sctx->resp_buf.clear();
+        sctx->resp_buf.shrink_to_fit();
+    }
+
+    static void on_reset(lsquic_stream_t* /*s*/, lsquic_stream_ctx_t* h,
+                         int /*how*/) {
+        auto* sctx = reinterpret_cast<ClientStreamCtx*>(h);
+        if (sctx && sctx->bridge) {
+            sctx->bridge->mark_remote_eof(true);
+        }
+    }
+
+    static void on_close(lsquic_stream_t* /*s*/, lsquic_stream_ctx_t* h) {
+        auto* sctx = reinterpret_cast<ClientStreamCtx*>(h);
+        if (!sctx) return;
+        if (sctx->bridge) {
+            if (sctx->self) {
+                sctx->self->active_tcp_bridges_.erase(sctx->bridge);
+            }
+            sctx->bridge->mark_engine_closed();
+        }
+        delete sctx;
+    }
+
+    static void on_datagram(lsquic_conn_t* c, const void* buf, size_t sz) {
+        auto* self =
+            reinterpret_cast<Hy2ClientSession*>(lsquic_conn_get_ctx(c));
+        if (!self) return;
+        auto complete =
+            self->reassembler_.push(static_cast<const uint8_t*>(buf), sz);
+        if (!complete.has_value()) return;
+
+        std::shared_ptr<UdpAssocQueue> q;
+        {
+            std::lock_guard<std::mutex> lock(self->udp_mutex_);
+            auto it = self->udp_assocs_.find(complete->session_id);
+            if (it != self->udp_assocs_.end()) q = it->second;
+        }
+        if (!q) return;
+        {
+            std::lock_guard<std::mutex> lock(q->mutex);
+            if (q->closed || q->packets.size() >= 128) return;
+            q->packets.push_back(std::move(complete->payload));
+        }
+        q->cv.notify_all();
+    }
+
+    static ssize_t on_dg_write(lsquic_conn_t* c, void* buf, size_t sz) {
+        auto* self =
+            reinterpret_cast<Hy2ClientSession*>(lsquic_conn_get_ctx(c));
+        if (!self) {
+            lsquic_conn_want_datagram_write(c, 0);
+            return -1;
+        }
+        while (self->dg_wire_frames_.empty() && !self->dg_pending_.empty()) {
+            PendingOutDatagram next = std::move(self->dg_pending_.front());
+            self->dg_pending_.pop_front();
+            uint16_t pid = self->next_packet_id_++;
+            if (self->next_packet_id_ == 0) self->next_packet_id_ = 1;
+            slice_hy2_udp_datagram(next.session_id, pid, next.address,
+                                   next.payload.data(), next.payload.size(), sz,
+                                   self->dg_wire_frames_);
+        }
+        if (self->dg_wire_frames_.empty()) {
+            lsquic_conn_want_datagram_write(c, 0);
+            return -1;
+        }
+        if (self->dg_wire_frames_.front().size() > sz) {
+            self->dg_wire_frames_.pop_front();
+            if (self->dg_wire_frames_.empty() && self->dg_pending_.empty()) {
+                lsquic_conn_want_datagram_write(c, 0);
+            }
+            return -1;
+        }
+        const auto& frame = self->dg_wire_frames_.front();
+        size_t flen = frame.size();
+        std::memcpy(buf, frame.data(), flen);
+        self->dg_wire_frames_.pop_front();
+        if (!self->dg_wire_frames_.empty() || !self->dg_pending_.empty()) {
+            lsquic_conn_want_datagram_write(c, 1);
+        } else {
+            lsquic_conn_want_datagram_write(c, 0);
+        }
+        return static_cast<ssize_t>(flen);
+    }
+
+    void event_loop() {
+        uint8_t rx_buf[64 * 1024];
+        while (alive_.load(std::memory_order_acquire) &&
+               !conn_closed_atomic_.load(std::memory_order_acquire)) {
+            drain_tasks();
+            lsquic_engine_process_conns(engine_);
+            if (lsquic_engine_has_unsent_packets(engine_)) {
+                lsquic_engine_send_unsent_packets(engine_);
+            }
+            if (!alive_.load(std::memory_order_acquire) ||
+                conn_closed_atomic_.load(std::memory_order_acquire)) {
+                break;
+            }
+
+            int diff_us = 0;
+            int wait_ms = 50;
+            if (lsquic_engine_earliest_adv_tick(engine_, &diff_us)) {
+                if (diff_us <= 0) {
+                    wait_ms = 0;
+                } else {
+                    wait_ms = std::min(50, (diff_us + 999) / 1000);
+                }
+            }
+
+            struct pollfd pfds[2] = {
+                {fd_, POLLIN, 0},
+                {wake_pipe_[0], POLLIN, 0},
+            };
+            int pr = ::poll(pfds, 2, wait_ms);
+            if (pr <= 0) continue;
+
+            if (pfds[1].revents & POLLIN) {
+                uint8_t drain[64];
+                while (::read(wake_pipe_[0], drain, sizeof(drain)) > 0) {}
+                mailbox_->clear_armed();
+            }
+            if (pfds[0].revents & POLLIN) {
+                for (int batch = 0; batch < 32; ++batch) {
+                    sockaddr_storage peer{};
+                    socklen_t peer_len = sizeof(peer);
+                    ssize_t n = ::recvfrom(
+                        fd_, rx_buf, sizeof(rx_buf), 0,
+                        reinterpret_cast<sockaddr*>(&peer), &peer_len);
+                    if (n <= 0) break;
+                    const uint8_t* pkt_ptr = rx_buf;
+                    size_t pkt_len = static_cast<size_t>(n);
+                    if (salamander_.enabled()) {
+                        if (!salamander_.decode_in_place(rx_buf, pkt_len,
+                                                         pkt_ptr, pkt_len)) {
+                            continue;
+                        }
+                    }
+                    lsquic_engine_packet_in(
+                        engine_, pkt_ptr, pkt_len,
+                        reinterpret_cast<const sockaddr*>(&local_sa_),
+                        reinterpret_cast<const sockaddr*>(&peer),
+                        /*peer_ctx=*/this, 0);
+                }
+            }
+        }
+
+        drain_tasks();
+        if (conn_) {
+            lsquic_conn_close(conn_);
+            lsquic_engine_process_conns(engine_);
+        }
+        fail_and_wake_all();
+    }
+
+    Hy2LandingConfig cfg_;
+    sockaddr_storage peer_sa_{};
+    sockaddr_storage local_sa_{};
+    socklen_t local_sa_len_{0};
+    int family_{AF_INET};
+    SalamanderCodec salamander_;
+
+    SSL_CTX* ssl_ctx_{nullptr};
+    lsquic_engine_t* engine_{nullptr};
+    lsquic_conn_t* conn_{nullptr};
+    int fd_{-1};
+    int wake_pipe_[2]{-1, -1};
+    std::shared_ptr<EngineMailbox> mailbox_{std::make_shared<EngineMailbox>()};
+    std::atomic<bool> alive_{true};
+    std::atomic<bool> conn_closed_atomic_{false};
+    std::atomic<bool> udp_enabled_{false};
+    std::thread event_thread_;
+
+    std::mutex state_mutex_;
+    std::condition_variable auth_cv_;
+    bool auth_finished_{false};
+    bool auth_ok_{false};
+    bool conn_closed_{false};
+    bool auth_stream_opened_{false};
+
+    std::deque<std::shared_ptr<QuicTcpBridge>> pending_tcp_bridges_;
+    std::set<std::shared_ptr<QuicTcpBridge>> active_tcp_bridges_;
+
+    Hy2UdpReassembler reassembler_;
+    uint16_t next_packet_id_{1};
+    std::deque<PendingOutDatagram> dg_pending_;
+    std::deque<std::vector<uint8_t>> dg_wire_frames_;
+
+    std::atomic<uint32_t> next_udp_session_id_{1};
+    std::mutex udp_mutex_;
+    std::unordered_map<uint32_t, std::shared_ptr<UdpAssocQueue>> udp_assocs_;
+};
+
+class Hy2LandingTcpStream : public InboundStream {
+public:
+    Hy2LandingTcpStream(std::shared_ptr<Hy2ClientSession> session,
+                        std::shared_ptr<QuicTcpBridge> bridge)
+        : session_(std::move(session)), bridge_(std::move(bridge)) {}
+
+    ~Hy2LandingTcpStream() override { bridge_->request_fin(); }
+
+    size_t read(uint8_t* buffer, size_t capacity) override {
+        return bridge_->blocking_read(buffer, capacity);
+    }
+
+    size_t write(const uint8_t* data, size_t length) override {
+        return bridge_->blocking_write(data, length);
+    }
+
+private:
+    std::shared_ptr<Hy2ClientSession> session_;
+    std::shared_ptr<QuicTcpBridge> bridge_;
+};
+
+class Hy2LandingUdpStream : public InboundStream {
+public:
+    Hy2LandingUdpStream(std::shared_ptr<Hy2ClientSession> session,
+                        uint32_t session_id,
+                        std::shared_ptr<Hy2ClientSession::UdpAssocQueue> queue,
+                        std::string formatted_dest)
+        : session_(std::move(session)),
+          session_id_(session_id),
+          queue_(std::move(queue)),
+          formatted_dest_(std::move(formatted_dest)) {}
+
+    ~Hy2LandingUdpStream() override {
+        session_->close_udp_association(session_id_);
+    }
+
+    size_t read(uint8_t* buffer, size_t capacity) override {
+        std::unique_lock<std::mutex> lock(queue_->mutex);
+        bool ok = queue_->cv.wait_for(lock, kUdpLandingIdleTimeout, [&] {
+            return !queue_->packets.empty() || queue_->closed;
+        });
+        if (!ok || queue_->packets.empty()) return 0;
+        if (queue_->packets.front().size() > capacity) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+        size_t n = queue_->packets.front().size();
+        if (n > 0) std::memcpy(buffer, queue_->packets.front().data(), n);
+        queue_->packets.pop_front();
+        return n;
+    }
+
+    size_t write(const uint8_t* data, size_t length) override {
+        if (!session_->send_udp_datagram(session_id_, formatted_dest_, data,
+                                         length)) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+        return length;
+    }
+
+private:
+    std::shared_ptr<Hy2ClientSession> session_;
+    uint32_t session_id_;
+    std::shared_ptr<Hy2ClientSession::UdpAssocQueue> queue_;
+    std::string formatted_dest_;
+};
+
+class Hy2ClientPool {
+public:
+    explicit Hy2ClientPool(Hy2LandingConfig cfg) : cfg_(std::move(cfg)) {
+        if (!cfg_.dns) cfg_.dns = std::make_shared<DnsResolver>();
+    }
+
+    ~Hy2ClientPool() {
+        std::shared_ptr<Hy2ClientSession> active;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            active = std::move(active_);
+        }
+        if (active) active->shutdown_session();
+    }
+
+    std::shared_ptr<InboundStream> dial(const Destination& destination) {
+        if (cfg_.address.empty() || cfg_.port == 0 || cfg_.password.empty()) {
+            throw OpenError(OpenError::Kind::Settings);
+        }
+        auto formatted_dest =
+            format_hy2_address(destination.host, destination.port);
+        if (!formatted_dest.has_value()) {
+            throw OpenError(OpenError::Kind::Settings);
+        }
+
+        auto session = acquire_authenticated_session();
+        if (!session) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+
+        if (destination.transport == Transport::Tcp) {
+            auto bridge =
+                session->open_tcp_stream(destination.host, destination.port);
+            if (!bridge) {
+                throw OpenError(OpenError::Kind::Transport);
+            }
+            return std::make_shared<Hy2LandingTcpStream>(std::move(session),
+                                                         std::move(bridge));
+        }
+
+        auto [sid, queue] = session->open_udp_association();
+        if (!queue) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+        return std::make_shared<Hy2LandingUdpStream>(
+            std::move(session), sid, std::move(queue),
+            std::move(*formatted_dest));
+    }
+
+private:
+    std::shared_ptr<Hy2ClientSession> acquire_authenticated_session() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (active_ && active_->is_healthy()) {
+            return active_;
+        }
+        active_.reset();
+
+        std::string host = strip_brackets(cfg_.address);
+        std::vector<std::string> candidates;
+        if (dns_wire::ip_literal_family(host) != 0) {
+            candidates.push_back(host);
+        } else {
+            candidates = cfg_.dns->lookup(host);
+        }
+        if (candidates.empty()) return nullptr;
+
+        for (const auto& ip : candidates) {
+            sockaddr_storage peer_sa{};
+            socklen_t peer_sa_len = 0;
+            int family = 0;
+            if (!parse_sockaddr(ip, cfg_.port, peer_sa, peer_sa_len, family)) {
+                continue;
+            }
+            auto attempt = std::make_shared<Hy2ClientSession>(
+                cfg_, peer_sa, family);
+            if (attempt->connect_and_authenticate()) {
+                active_ = attempt;
+                return active_;
+            }
+        }
+        return nullptr;
+    }
+
+    Hy2LandingConfig cfg_;
+    std::mutex mutex_;
+    std::shared_ptr<Hy2ClientSession> active_;
+};
+
+}  // namespace
+
+LandFn make_hy2_landing(Hy2LandingConfig config) {
+    auto pool = std::make_shared<Hy2ClientPool>(std::move(config));
+    return [pool](const Destination& destination) -> std::shared_ptr<InboundStream> {
+        return pool->dial(destination);
+    };
 }
 
 }  // namespace kerlico
