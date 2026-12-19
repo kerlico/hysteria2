@@ -28,6 +28,7 @@
 #include <poll.h>
 #include <set>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -71,6 +72,42 @@ void set_nosigpipe(int fd) {
 #else
     (void)fd;
 #endif
+}
+
+void set_udp_socket_buffers(int fd) {
+    for (int sz : {4 * 1024 * 1024, 2 * 1024 * 1024, 1 * 1024 * 1024}) {
+        if (::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz)) == 0) break;
+    }
+    for (int sz : {4 * 1024 * 1024, 2 * 1024 * 1024, 1 * 1024 * 1024}) {
+        if (::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) == 0) break;
+    }
+}
+
+void fast_random_bytes(uint8_t* out, size_t len) {
+    struct BufferedRng {
+        uint8_t pool[512]{};
+        size_t pos{sizeof(pool)};
+
+        void next(uint8_t* dst, size_t n) {
+            while (n > 0) {
+                if (pos >= sizeof(pool)) {
+                    RAND_bytes(pool, sizeof(pool));
+                    pos = 0;
+                }
+                size_t take = std::min(n, sizeof(pool) - pos);
+                std::memcpy(dst, pool + pos, take);
+                dst += take;
+                pos += take;
+                n -= take;
+            }
+        }
+    };
+    thread_local BufferedRng rng;
+    if (len > 256) {
+        RAND_bytes(out, len);
+        return;
+    }
+    rng.next(out, len);
 }
 
 std::string strip_brackets(const std::string& host) {
@@ -219,11 +256,17 @@ std::string random_ascii_padding(size_t min_len, size_t max_len) {
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     constexpr size_t kAlphaLen = sizeof(kAlphabet) - 1;
     uint16_t r = 0;
-    RAND_bytes(reinterpret_cast<uint8_t*>(&r), sizeof(r));
+    fast_random_bytes(reinterpret_cast<uint8_t*>(&r), sizeof(r));
     size_t span = (max_len > min_len) ? (max_len - min_len + 1) : 1;
     size_t len = min_len + (static_cast<size_t>(r) % span);
-    std::vector<uint8_t> raw(len);
-    if (len > 0) RAND_bytes(raw.data(), raw.size());
+    uint8_t stack_raw[512];
+    std::vector<uint8_t> heap_raw;
+    uint8_t* raw = stack_raw;
+    if (len > sizeof(stack_raw)) {
+        heap_raw.resize(len);
+        raw = heap_raw.data();
+    }
+    if (len > 0) fast_random_bytes(raw, len);
     std::string out(len, 'a');
     for (size_t i = 0; i < len; ++i) {
         out[i] = kAlphabet[raw[i] % kAlphaLen];
@@ -327,12 +370,12 @@ public:
 
     void encode(const uint8_t* clear, size_t len, std::vector<uint8_t>& out) const {
         out.resize(8 + len);
-        RAND_bytes(out.data(), 8);
-        uint8_t key[BLAKE2B256_DIGEST_LENGTH];
-        derive_mask(out.data(), key);
-        for (size_t i = 0; i < len; ++i) {
-            out[8 + i] = static_cast<uint8_t>(clear[i] ^ key[i % sizeof(key)]);
-        }
+        fast_random_bytes(out.data(), 8);
+        alignas(8) uint8_t key[BLAKE2B256_DIGEST_LENGTH];
+        uint64_t ks[4];
+        derive_mask(out.data(), key, ks);
+        size_t off = 0;
+        xor_stream_32(out.data() + 8, clear, len, key, ks, off);
     }
 
     void encode_iov(const struct iovec* iov, size_t iovlen,
@@ -340,14 +383,17 @@ public:
         size_t total = 0;
         for (size_t i = 0; i < iovlen; ++i) total += iov[i].iov_len;
         out.resize(8 + total);
-        RAND_bytes(out.data(), 8);
-        uint8_t key[BLAKE2B256_DIGEST_LENGTH];
-        derive_mask(out.data(), key);
+        fast_random_bytes(out.data(), 8);
+        alignas(8) uint8_t key[BLAKE2B256_DIGEST_LENGTH];
+        uint64_t ks[4];
+        derive_mask(out.data(), key, ks);
         size_t off = 0;
+        uint8_t* dst = out.data() + 8;
         for (size_t i = 0; i < iovlen; ++i) {
             const auto* src = static_cast<const uint8_t*>(iov[i].iov_base);
-            for (size_t j = 0; j < iov[i].iov_len; ++j, ++off) {
-                out[8 + off] = static_cast<uint8_t>(src[j] ^ key[off % sizeof(key)]);
+            size_t seg_len = iov[i].iov_len;
+            if (seg_len > 0) {
+                xor_stream_32(dst + off, src, seg_len, key, ks, off);
             }
         }
     }
@@ -355,30 +401,299 @@ public:
     bool decode_in_place(uint8_t* wire, size_t wire_len, const uint8_t*& out_ptr,
                          size_t& out_len) const {
         if (wire_len <= 8) return false;
-        uint8_t key[BLAKE2B256_DIGEST_LENGTH];
-        derive_mask(wire, key);
+        alignas(8) uint8_t key[BLAKE2B256_DIGEST_LENGTH];
+        uint64_t ks[4];
+        derive_mask(wire, key, ks);
         size_t n = wire_len - 8;
         uint8_t* body = wire + 8;
-        for (size_t i = 0; i < n; ++i) {
-            body[i] = static_cast<uint8_t>(body[i] ^ key[i % sizeof(key)]);
-        }
+        size_t off = 0;
+        xor_stream_32(body, body, n, key, ks, off);
         out_ptr = body;
         out_len = n;
         return true;
     }
 
 private:
+    static void xor_stream_32(uint8_t* dst, const uint8_t* src, size_t len,
+                              const uint8_t key[BLAKE2B256_DIGEST_LENGTH],
+                              const uint64_t ks[4], size_t& off) {
+        size_t j = 0;
+        while (j < len && (off & 7) != 0) {
+            dst[j] = static_cast<uint8_t>(src[j] ^ key[off & 31]);
+            ++j;
+            ++off;
+        }
+        if ((off & 31) == 0) {
+            for (; j + 32 <= len; j += 32, off += 32) {
+                uint64_t v0, v1, v2, v3;
+                std::memcpy(&v0, src + j + 0, 8);
+                std::memcpy(&v1, src + j + 8, 8);
+                std::memcpy(&v2, src + j + 16, 8);
+                std::memcpy(&v3, src + j + 24, 8);
+                v0 ^= ks[0];
+                v1 ^= ks[1];
+                v2 ^= ks[2];
+                v3 ^= ks[3];
+                std::memcpy(dst + j + 0, &v0, 8);
+                std::memcpy(dst + j + 8, &v1, 8);
+                std::memcpy(dst + j + 16, &v2, 8);
+                std::memcpy(dst + j + 24, &v3, 8);
+            }
+        }
+        for (; j + 8 <= len; j += 8, off += 8) {
+            uint64_t v;
+            std::memcpy(&v, src + j, 8);
+            v ^= ks[(off >> 3) & 3];
+            std::memcpy(dst + j, &v, 8);
+        }
+        for (; j < len; ++j, ++off) {
+            dst[j] = static_cast<uint8_t>(src[j] ^ key[off & 31]);
+        }
+    }
+
     void derive_mask(const uint8_t salt[8],
-                     uint8_t out[BLAKE2B256_DIGEST_LENGTH]) const {
+                     uint8_t out[BLAKE2B256_DIGEST_LENGTH],
+                     uint64_t ks[4]) const {
         BLAKE2B_CTX ctx;
         BLAKE2B256_Init(&ctx);
         BLAKE2B256_Update(&ctx, password_.data(), password_.size());
         BLAKE2B256_Update(&ctx, salt, 8);
         BLAKE2B256_Final(out, &ctx);
+        std::memcpy(&ks[0], out + 0, 8);
+        std::memcpy(&ks[1], out + 8, 8);
+        std::memcpy(&ks[2], out + 16, 8);
+        std::memcpy(&ks[3], out + 24, 8);
     }
 
     std::string password_;
 };
+
+// Reusable per-engine UDP send/receive scratch space (single-threaded on
+// engine event loop; avoids per-packet obfs vector reallocations and supports
+// Linux recvmmsg/sendmmsg batching).
+struct UdpIoScratch {
+    static constexpr size_t kBatchSize = 32;
+#ifdef __linux__
+    static constexpr size_t kRxSlotSize = 8192;
+    std::vector<uint8_t> rx_slab;
+    std::array<sockaddr_storage, kBatchSize> rx_peers{};
+    std::array<struct iovec, kBatchSize> rx_iov{};
+    std::array<struct mmsghdr, kBatchSize> rx_msgs{};
+
+    std::array<std::vector<uint8_t>, kBatchSize> tx_obfs_batch{};
+    std::array<struct iovec, kBatchSize> tx_obfs_iov{};
+    std::array<struct mmsghdr, kBatchSize> tx_msgs{};
+
+    UdpIoScratch() : rx_slab(kBatchSize * kRxSlotSize) {
+        for (size_t k = 0; k < kBatchSize; ++k) {
+            rx_iov[k].iov_base = rx_slab.data() + k * kRxSlotSize;
+            rx_iov[k].iov_len = kRxSlotSize;
+            rx_msgs[k].msg_hdr.msg_name = &rx_peers[k];
+            rx_msgs[k].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
+            rx_msgs[k].msg_hdr.msg_iov = &rx_iov[k];
+            rx_msgs[k].msg_hdr.msg_iovlen = 1;
+            tx_obfs_batch[k].reserve(2048);
+        }
+    }
+#else
+    std::vector<uint8_t> rx_single;
+    std::vector<uint8_t> tx_obfs_single;
+
+    UdpIoScratch() : rx_single(64 * 1024) { tx_obfs_single.reserve(2048); }
+#endif
+
+    UdpIoScratch(const UdpIoScratch&) = delete;
+    UdpIoScratch& operator=(const UdpIoScratch&) = delete;
+};
+
+int hy2_send_packets_io(int fd, const SalamanderCodec& salamander,
+                        UdpIoScratch& scratch,
+                        const struct lsquic_out_spec* specs, unsigned count,
+                        bool ignore_send_err) {
+    if (count == 0) return 0;
+    const bool obfs = salamander.enabled();
+#ifdef __linux__
+    int sent = 0;
+    unsigned idx = 0;
+    while (idx < count) {
+        unsigned batch =
+            std::min<unsigned>(count - idx, static_cast<unsigned>(UdpIoScratch::kBatchSize));
+        for (unsigned k = 0; k < batch; ++k) {
+            const auto& sp = specs[idx + k];
+            socklen_t namelen = (sp.dest_sa->sa_family == AF_INET)
+                                    ? sizeof(sockaddr_in)
+                                    : sizeof(sockaddr_in6);
+            auto& mhdr = scratch.tx_msgs[k].msg_hdr;
+            std::memset(&mhdr, 0, sizeof(mhdr));
+            mhdr.msg_name = const_cast<sockaddr*>(sp.dest_sa);
+            mhdr.msg_namelen = namelen;
+            if (obfs) {
+                auto& obuf = scratch.tx_obfs_batch[k];
+                salamander.encode_iov(sp.iov, sp.iovlen, obuf);
+                scratch.tx_obfs_iov[k].iov_base = obuf.data();
+                scratch.tx_obfs_iov[k].iov_len = obuf.size();
+                mhdr.msg_iov = &scratch.tx_obfs_iov[k];
+                mhdr.msg_iovlen = 1;
+            } else {
+                mhdr.msg_iov = sp.iov;
+                mhdr.msg_iovlen =
+                    static_cast<decltype(mhdr.msg_iovlen)>(sp.iovlen);
+            }
+            scratch.tx_msgs[k].msg_len = 0;
+        }
+
+        int rc = 0;
+        do {
+            rc = ::sendmmsg(fd, scratch.tx_msgs.data(), batch, 0);
+        } while (rc < 0 && errno == EINTR);
+
+        if (rc > 0) {
+            sent += rc;
+            idx += static_cast<unsigned>(rc);
+            if (static_cast<unsigned>(rc) < batch) {
+                ssize_t one = 0;
+                do {
+                    one = ::sendmsg(fd, &scratch.tx_msgs[static_cast<size_t>(rc)].msg_hdr, 0);
+                } while (one < 0 && errno == EINTR);
+                if (one >= 0) {
+                    ++sent;
+                    ++idx;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                } else if (ignore_send_err) {
+                    ++sent;
+                    ++idx;
+                } else {
+                    return -1;
+                }
+            }
+        } else {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            if (ignore_send_err) {
+                ++sent;
+                ++idx;
+            } else {
+                return -1;
+            }
+        }
+    }
+    return sent;
+#else
+    int sent = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        socklen_t namelen = (specs[i].dest_sa->sa_family == AF_INET)
+                                ? sizeof(sockaddr_in)
+                                : sizeof(sockaddr_in6);
+        struct msghdr msg{};
+        msg.msg_name = const_cast<sockaddr*>(specs[i].dest_sa);
+        msg.msg_namelen = namelen;
+        struct iovec obfs_iov{};
+        if (obfs) {
+            salamander.encode_iov(specs[i].iov, specs[i].iovlen,
+                                  scratch.tx_obfs_single);
+            obfs_iov.iov_base = scratch.tx_obfs_single.data();
+            obfs_iov.iov_len = scratch.tx_obfs_single.size();
+            msg.msg_iov = &obfs_iov;
+            msg.msg_iovlen = 1;
+        } else {
+            msg.msg_iov = specs[i].iov;
+            msg.msg_iovlen =
+                static_cast<decltype(msg.msg_iovlen)>(specs[i].iovlen);
+        }
+        ssize_t n = 0;
+        do {
+            n = ::sendmsg(fd, &msg, 0);
+        } while (n < 0 && errno == EINTR);
+        if (n >= 0) {
+            ++sent;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        } else if (ignore_send_err) {
+            ++sent;
+        } else {
+            return -1;
+        }
+    }
+    return sent;
+#endif
+}
+
+void hy2_recv_packets_io(int fd, lsquic_engine_t* engine,
+                         const sockaddr* local_sa, void* peer_ctx,
+                         const SalamanderCodec& salamander,
+                         UdpIoScratch& scratch) {
+    const bool obfs = salamander.enabled();
+#ifdef __linux__
+    for (int round = 0; round < 2; ++round) {
+        for (size_t k = 0; k < UdpIoScratch::kBatchSize; ++k) {
+            scratch.rx_msgs[k].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
+            scratch.rx_msgs[k].msg_hdr.msg_controllen = 0;
+            scratch.rx_msgs[k].msg_hdr.msg_flags = 0;
+            scratch.rx_msgs[k].msg_len = 0;
+        }
+        int got = 0;
+        do {
+            got = ::recvmmsg(fd, scratch.rx_msgs.data(),
+                             static_cast<unsigned>(UdpIoScratch::kBatchSize),
+                             MSG_DONTWAIT, nullptr);
+        } while (got < 0 && errno == EINTR);
+        if (got <= 0) break;
+
+        for (int k = 0; k < got; ++k) {
+            const size_t slot = static_cast<size_t>(k);
+            size_t pkt_len = scratch.rx_msgs[slot].msg_len;
+            if (pkt_len == 0 || (scratch.rx_msgs[slot].msg_hdr.msg_flags & MSG_TRUNC)) {
+                continue;
+            }
+            uint8_t* raw_ptr = scratch.rx_slab.data() + slot * UdpIoScratch::kRxSlotSize;
+            const uint8_t* pkt_ptr = raw_ptr;
+            if (obfs) {
+                if (!salamander.decode_in_place(raw_ptr, pkt_len, pkt_ptr, pkt_len)) {
+                    continue;
+                }
+            }
+            lsquic_engine_packet_in(
+                engine, pkt_ptr, pkt_len, local_sa,
+                reinterpret_cast<const sockaddr*>(&scratch.rx_peers[slot]),
+                peer_ctx, 0);
+        }
+        if (static_cast<size_t>(got) < UdpIoScratch::kBatchSize) break;
+    }
+#else
+    for (size_t batch = 0; batch < UdpIoScratch::kBatchSize; ++batch) {
+        sockaddr_storage peer{};
+        struct iovec iov{};
+        iov.iov_base = scratch.rx_single.data();
+        iov.iov_len = scratch.rx_single.size();
+        struct msghdr msg{};
+        msg.msg_name = &peer;
+        msg.msg_namelen = sizeof(peer);
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+
+        ssize_t n = 0;
+        do {
+            n = ::recvmsg(fd, &msg, 0);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) break;
+        if (n == 0 || (msg.msg_flags & MSG_TRUNC)) continue;
+
+        const uint8_t* pkt_ptr = scratch.rx_single.data();
+        size_t pkt_len = static_cast<size_t>(n);
+        if (obfs) {
+            if (!salamander.decode_in_place(scratch.rx_single.data(), pkt_len,
+                                            pkt_ptr, pkt_len)) {
+                continue;
+            }
+        }
+        lsquic_engine_packet_in(
+            engine, pkt_ptr, pkt_len, local_sa,
+            reinterpret_cast<const sockaddr*>(&peer), peer_ctx, 0);
+    }
+#endif
+}
 
 // --- Hysteria 2 UDP Datagram Framing & Fragment Reassembler ---
 
@@ -681,15 +996,178 @@ struct PackedHttpHeaders {
     }
 };
 
+// Contiguous power-of-2 ring buffer supporting O(1) memcpy push_back, prepend,
+// pop_front, and zero-copy two-span iovec exposure for lsquic_stream_writev.
+class RingBuffer {
+public:
+    bool empty() const noexcept { return size_ == 0; }
+    size_t size() const noexcept { return size_; }
+
+    void push_back(const uint8_t* data, size_t len) {
+        if (len == 0) return;
+        reserve_extra(len);
+        const size_t cap = buf_.size();
+        const size_t mask = cap - 1;
+        const size_t tail = (head_ + size_) & mask;
+        const size_t first = std::min(len, cap - tail);
+        std::memcpy(buf_.data() + tail, data, first);
+        if (len > first) {
+            std::memcpy(buf_.data(), data + first, len - first);
+        }
+        size_ += len;
+    }
+
+    void prepend(const uint8_t* data, size_t len) {
+        if (len == 0) return;
+        reserve_extra(len);
+        const size_t cap = buf_.size();
+        const size_t mask = cap - 1;
+        head_ = (head_ - len) & mask;
+        const size_t first = std::min(len, cap - head_);
+        std::memcpy(buf_.data() + head_, data, first);
+        if (len > first) {
+            std::memcpy(buf_.data(), data + first, len - first);
+        }
+        size_ += len;
+    }
+
+    size_t pop_front(uint8_t* out, size_t max_len) {
+        const size_t take = std::min(max_len, size_);
+        if (take == 0) return 0;
+        const size_t cap = buf_.size();
+        const size_t first = std::min(take, cap - head_);
+        std::memcpy(out, buf_.data() + head_, first);
+        if (take > first) {
+            std::memcpy(out + first, buf_.data(), take - first);
+        }
+        consume(take);
+        return take;
+    }
+
+    void consume(size_t n) noexcept {
+        if (n >= size_) {
+            head_ = 0;
+            size_ = 0;
+            return;
+        }
+        head_ = (head_ + n) & (buf_.size() - 1);
+        size_ -= n;
+    }
+
+    int readable_iov(struct iovec out[2]) const noexcept {
+        if (size_ == 0) return 0;
+        const size_t cap = buf_.size();
+        const size_t first = std::min(size_, cap - head_);
+        out[0].iov_base = const_cast<uint8_t*>(buf_.data() + head_);
+        out[0].iov_len = first;
+        if (size_ > first) {
+            out[1].iov_base = const_cast<uint8_t*>(buf_.data());
+            out[1].iov_len = size_ - first;
+            return 2;
+        }
+        return 1;
+    }
+
+private:
+    void reserve_extra(size_t extra) {
+        const size_t needed = size_ + extra;
+        if (needed <= buf_.size()) return;
+        size_t new_cap = buf_.empty() ? (32 * 1024) : buf_.size();
+        while (new_cap < needed) {
+            new_cap <<= 1;
+        }
+        std::vector<uint8_t> grown(new_cap);
+        if (size_ > 0) {
+            const size_t cap = buf_.size();
+            const size_t first = std::min(size_, cap - head_);
+            std::memcpy(grown.data(), buf_.data() + head_, first);
+            if (size_ > first) {
+                std::memcpy(grown.data() + first, buf_.data(), size_ - first);
+            }
+        }
+        buf_.swap(grown);
+        head_ = 0;
+    }
+
+    std::vector<uint8_t> buf_;
+    size_t head_{0};
+    size_t size_{0};
+};
+
+struct EngineMailbox {
+    std::mutex mutex;
+    std::vector<std::function<void()>> tasks;
+    std::vector<std::function<void()>> drain_buf;
+    int wake_write_fd{-1};
+    bool wake_armed{false};
+    bool closed{false};
+
+    void attach_pipe(int write_fd) {
+        std::lock_guard<std::mutex> lock(mutex);
+        wake_write_fd = write_fd;
+        wake_armed = false;
+        closed = false;
+        tasks.reserve(64);
+        drain_buf.reserve(64);
+    }
+
+    void clear_armed() {
+        std::lock_guard<std::mutex> lock(mutex);
+        wake_armed = false;
+    }
+
+    void wake() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (wake_write_fd >= 0 && !wake_armed) {
+            wake_armed = true;
+            uint8_t b = 1;
+            (void)::write(wake_write_fd, &b, 1);
+        }
+    }
+
+    void post(std::function<void()> fn) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (closed) return;
+        tasks.push_back(std::move(fn));
+        if (wake_write_fd >= 0 && !wake_armed) {
+            wake_armed = true;
+            uint8_t b = 1;
+            (void)::write(wake_write_fd, &b, 1);
+        }
+    }
+
+    void drain() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (tasks.empty()) return;
+            drain_buf.swap(tasks);
+        }
+        for (auto& fn : drain_buf) {
+            if (fn) fn();
+        }
+        drain_buf.clear();
+    }
+
+    void shutdown() {
+        std::vector<std::function<void()>> discarded;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            closed = true;
+            wake_write_fd = -1;
+            discarded.swap(tasks);
+        }
+    }
+};
+
 // Shared bidirectional TCP stream bridge between worker thread and lsquic
 // engine event thread.
-struct QuicTcpBridge {
+struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
     std::mutex mutex;
     std::condition_variable rx_cv;
     std::condition_variable tx_cv;
 
-    std::deque<uint8_t> rx_pipe;
-    std::deque<uint8_t> tx_buf;
+    RingBuffer rx_pipe;
+    RingBuffer tx_buf;
 
     // Client-side TCPResponse status handshake:
     bool resp_ready{false};
@@ -699,16 +1177,36 @@ struct QuicTcpBridge {
     bool reset_error{false};
     bool fin_after_tx{false};
     bool engine_closed{false};
+    uint32_t tx_waiters{0};
     lsquic_stream_t* stream{nullptr};
-    std::function<void()> wake_write;
+    std::weak_ptr<EngineMailbox> mailbox;
+    std::atomic<bool> write_queued{false};
+
+    void schedule_wantwrite_if_needed(const std::shared_ptr<EngineMailbox>& mb) {
+        if (!mb) return;
+        std::weak_ptr<QuicTcpBridge> weak_br = shared_from_this();
+        mb->post([weak_br]() {
+            if (auto br = weak_br.lock()) {
+                lsquic_stream_t* st = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(br->mutex);
+                    st = br->stream;
+                    if (!st) {
+                        br->write_queued.store(false, std::memory_order_release);
+                    }
+                }
+                if (st) lsquic_stream_wantwrite(st, 1);
+            }
+        });
+    }
 
     void push_rx(const uint8_t* data, size_t len) {
         if (len == 0) return;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            rx_pipe.insert(rx_pipe.end(), data, data + len);
+            rx_pipe.push_back(data, len);
         }
-        rx_cv.notify_all();
+        rx_cv.notify_one();
     }
 
     void mark_remote_eof(bool is_error) {
@@ -731,7 +1229,8 @@ struct QuicTcpBridge {
             engine_closed = true;
             remote_eof = true;
             stream = nullptr;
-            wake_write = nullptr;
+            mailbox.reset();
+            write_queued.store(false, std::memory_order_release);
             if (!resp_ready) {
                 resp_ready = true;
                 resp_ok = false;
@@ -745,12 +1244,7 @@ struct QuicTcpBridge {
         std::unique_lock<std::mutex> lock(mutex);
         rx_cv.wait(lock, [&] { return !rx_pipe.empty() || remote_eof; });
         if (!rx_pipe.empty()) {
-            size_t n = std::min(capacity, rx_pipe.size());
-            for (size_t i = 0; i < n; ++i) {
-                buffer[i] = rx_pipe.front();
-                rx_pipe.pop_front();
-            }
-            return n;
+            return rx_pipe.pop_front(buffer, capacity);
         }
         if (reset_error) throw OpenError(OpenError::Kind::Transport);
         return 0;
@@ -758,33 +1252,45 @@ struct QuicTcpBridge {
 
     size_t blocking_write(const uint8_t* data, size_t length) {
         if (length == 0) return 0;
-        std::function<void()> wake;
+        std::shared_ptr<EngineMailbox> mb;
         {
             std::unique_lock<std::mutex> lock(mutex);
-            tx_cv.wait(lock, [&] {
-                return tx_buf.size() < kMaxStreamBacklog || engine_closed ||
-                       reset_error || fin_after_tx;
-            });
+            if (tx_buf.size() >= kMaxStreamBacklog && !engine_closed &&
+                !reset_error && !fin_after_tx) {
+                ++tx_waiters;
+                struct WaiterGuard {
+                    uint32_t* cnt;
+                    ~WaiterGuard() { --(*cnt); }
+                } wg{&tx_waiters};
+                tx_cv.wait(lock, [&] {
+                    return tx_buf.size() < kMaxStreamBacklog || engine_closed ||
+                           reset_error || fin_after_tx;
+                });
+            }
             if (engine_closed || reset_error || fin_after_tx) {
                 throw OpenError(OpenError::Kind::Transport);
             }
-            tx_buf.insert(tx_buf.end(), data, data + length);
-            wake = wake_write;
+            tx_buf.push_back(data, length);
+            if (stream && !write_queued.exchange(true, std::memory_order_acq_rel)) {
+                mb = mailbox.lock();
+            }
         }
-        if (wake) wake();
+        schedule_wantwrite_if_needed(mb);
         return length;
     }
 
     void request_fin() {
-        std::function<void()> wake;
+        std::shared_ptr<EngineMailbox> mb;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (!fin_after_tx && !engine_closed) {
                 fin_after_tx = true;
-                wake = wake_write;
+                if (stream && !write_queued.exchange(true, std::memory_order_acq_rel)) {
+                    mb = mailbox.lock();
+                }
             }
         }
-        if (wake) wake();
+        schedule_wantwrite_if_needed(mb);
     }
 };
 
@@ -792,23 +1298,28 @@ void flush_bridge_on_engine(lsquic_stream_t* s,
                             const std::shared_ptr<QuicTcpBridge>& bridge,
                             bool& fin_sent) {
     if (!s || !bridge) return;
-    bool notify_tx = false;
+    bool wrote_any = false;
+    bool wake_tx = false;
     bool should_fin = false;
     {
         std::lock_guard<std::mutex> lock(bridge->mutex);
+        bridge->write_queued.store(false, std::memory_order_release);
         while (!bridge->tx_buf.empty()) {
-            uint8_t chunk[16 * 1024];
-            size_t take = std::min<size_t>(sizeof(chunk), bridge->tx_buf.size());
-            for (size_t i = 0; i < take; ++i) chunk[i] = bridge->tx_buf[i];
-            ssize_t nw = lsquic_stream_write(s, chunk, take);
+            struct iovec iov[2];
+            int iovcnt = bridge->tx_buf.readable_iov(iov);
+            const size_t avail = bridge->tx_buf.size();
+            ssize_t nw = lsquic_stream_writev(s, iov, iovcnt);
             if (nw > 0) {
-                bridge->tx_buf.erase(bridge->tx_buf.begin(),
-                                     bridge->tx_buf.begin() + nw);
-                notify_tx = true;
-                if (static_cast<size_t>(nw) < take) break;
+                bridge->tx_buf.consume(static_cast<size_t>(nw));
+                wrote_any = true;
+                if (static_cast<size_t>(nw) < avail) break;
             } else {
                 break;
             }
+        }
+        if (wrote_any && bridge->tx_waiters > 0 &&
+            bridge->tx_buf.size() < kMaxStreamBacklog) {
+            wake_tx = true;
         }
         if (bridge->tx_buf.empty()) {
             if (bridge->fin_after_tx && !fin_sent) {
@@ -820,8 +1331,10 @@ void flush_bridge_on_engine(lsquic_stream_t* s,
             lsquic_stream_wantwrite(s, 1);
         }
     }
-    if (notify_tx) {
+    if (wrote_any) {
         lsquic_stream_flush(s);
+    }
+    if (wake_tx) {
         bridge->tx_cv.notify_all();
     }
     if (should_fin && !fin_sent) {
@@ -846,18 +1359,23 @@ public:
         return bridge_->blocking_write(data, length);
     }
 
+    void close_write() override { bridge_->request_fin(); }
+
     void report_connect(bool ok) override {
         if (replied_.exchange(true, std::memory_order_acq_rel)) return;
         auto frame = encode_tcp_response(ok, ok ? "" : "connect failed");
-        std::function<void()> wake;
+        std::shared_ptr<EngineMailbox> mb;
         {
             std::lock_guard<std::mutex> lock(bridge_->mutex);
             if (bridge_->engine_closed) return;
-            bridge_->tx_buf.insert(bridge_->tx_buf.begin(), frame.begin(), frame.end());
+            bridge_->tx_buf.prepend(frame.data(), frame.size());
             if (!ok) bridge_->fin_after_tx = true;
-            wake = bridge_->wake_write;
+            if (bridge_->stream &&
+                !bridge_->write_queued.exchange(true, std::memory_order_acq_rel)) {
+                mb = bridge_->mailbox.lock();
+            }
         }
-        if (wake) wake();
+        bridge_->schedule_wantwrite_if_needed(mb);
     }
 
 private:
@@ -927,67 +1445,6 @@ struct StoredHy2User {
     std::shared_ptr<void> generation;
 };
 
-struct EngineMailbox {
-    std::mutex mutex;
-    std::deque<std::function<void()>> tasks;
-    int wake_write_fd{-1};
-    bool wake_armed{false};
-    bool closed{false};
-
-    void attach_pipe(int write_fd) {
-        std::lock_guard<std::mutex> lock(mutex);
-        wake_write_fd = write_fd;
-        wake_armed = false;
-        closed = false;
-    }
-
-    void clear_armed() {
-        std::lock_guard<std::mutex> lock(mutex);
-        wake_armed = false;
-    }
-
-    void wake() {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (wake_write_fd >= 0 && !wake_armed) {
-            wake_armed = true;
-            uint8_t b = 1;
-            (void)::write(wake_write_fd, &b, 1);
-        }
-    }
-
-    void post(std::function<void()> fn) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (closed) return;
-        tasks.push_back(std::move(fn));
-        if (wake_write_fd >= 0 && !wake_armed) {
-            wake_armed = true;
-            uint8_t b = 1;
-            (void)::write(wake_write_fd, &b, 1);
-        }
-    }
-
-    void drain() {
-        std::deque<std::function<void()>> batch;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            batch.swap(tasks);
-        }
-        for (auto& fn : batch) {
-            if (fn) fn();
-        }
-    }
-
-    void shutdown() {
-        std::deque<std::function<void()>> discarded;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            closed = true;
-            wake_write_fd = -1;
-            discarded.swap(tasks);
-        }
-    }
-};
-
 struct Hy2ServerDispatchRefs {
     std::string tag;
     Outbound& outbound;
@@ -1037,6 +1494,7 @@ struct Hy2Inbound::Impl {
     socklen_t bind_addr_len{0};
     bool allow_udp{true};
     SalamanderCodec salamander;
+    UdpIoScratch udp_scratch;
 
     std::atomic<bool> stopping{false};
     std::thread event_thread;
@@ -1110,34 +1568,9 @@ struct Hy2Inbound::Impl {
     static int send_packets(void* ctx, const struct lsquic_out_spec* specs,
                             unsigned count) {
         auto* self = static_cast<Impl*>(ctx);
-        int sent = 0;
-        std::vector<uint8_t> obfs_buf;
-        for (unsigned i = 0; i < count; ++i) {
-            socklen_t namelen = (specs[i].dest_sa->sa_family == AF_INET)
-                                    ? sizeof(sockaddr_in)
-                                    : sizeof(sockaddr_in6);
-            ssize_t n = -1;
-            if (self->salamander.enabled()) {
-                self->salamander.encode_iov(specs[i].iov, specs[i].iovlen, obfs_buf);
-                n = ::sendto(self->fd, obfs_buf.data(), obfs_buf.size(), 0,
-                             specs[i].dest_sa, namelen);
-            } else {
-                struct msghdr msg{};
-                msg.msg_name = const_cast<sockaddr*>(specs[i].dest_sa);
-                msg.msg_namelen = namelen;
-                msg.msg_iov = specs[i].iov;
-                msg.msg_iovlen = static_cast<int>(specs[i].iovlen);
-                n = ::sendmsg(self->fd, &msg, 0);
-            }
-            if (n >= 0) {
-                ++sent;
-            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                break;
-            } else {
-                ++sent;  // avoid aborting engine batch on transient loopback error
-            }
-        }
-        return sent;
+        return hy2_send_packets_io(self->fd, self->salamander,
+                                   self->udp_scratch, specs, count,
+                                   /*ignore_send_err=*/true);
     }
 
     static lsquic_conn_ctx_t* on_new_conn(void* stream_if_ctx, lsquic_conn_t* c) {
@@ -1230,7 +1663,7 @@ struct Hy2Inbound::Impl {
         }
 
         // Raw Hysteria 2 0x401 bidirectional TCP stream:
-        uint8_t buf[32 * 1024];
+        uint8_t buf[64 * 1024];
         ssize_t n = lsquic_stream_read(s, buf, sizeof(buf));
         if (n < 0) {
             if (errno == EWOULDBLOCK || errno == EAGAIN) return;
@@ -1251,7 +1684,38 @@ struct Hy2Inbound::Impl {
 
         if (sctx->tcp_opened) {
             if (sctx->bridge) {
-                sctx->bridge->push_rx(buf, static_cast<size_t>(n));
+                bool saw_eof = false;
+                bool saw_err = false;
+                {
+                    std::lock_guard<std::mutex> lock(sctx->bridge->mutex);
+                    sctx->bridge->rx_pipe.push_back(buf, static_cast<size_t>(n));
+                    for (int extra = 0;
+                         extra < 3 && static_cast<size_t>(n) == sizeof(buf);
+                         ++extra) {
+                        n = lsquic_stream_read(s, buf, sizeof(buf));
+                        if (n > 0) {
+                            sctx->bridge->rx_pipe.push_back(
+                                buf, static_cast<size_t>(n));
+                        } else if (n == 0) {
+                            saw_eof = true;
+                            break;
+                        } else {
+                            if (errno != EWOULDBLOCK && errno != EAGAIN) {
+                                saw_err = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+                sctx->bridge->rx_cv.notify_one();
+                if (saw_err) {
+                    sctx->bridge->mark_remote_eof(true);
+                    lsquic_stream_close(s);
+                } else if (saw_eof) {
+                    lsquic_stream_wantread(s, 0);
+                    lsquic_stream_shutdown(s, 0);
+                    sctx->bridge->mark_remote_eof(false);
+                }
             }
             return;
         }
@@ -1279,20 +1743,7 @@ struct Hy2Inbound::Impl {
         sctx->tcp_opened = true;
         auto bridge = std::make_shared<QuicTcpBridge>();
         bridge->stream = s;
-        auto mb = sctx->impl->mailbox;
-        std::weak_ptr<QuicTcpBridge> weak_br = bridge;
-        bridge->wake_write = [mb, weak_br]() {
-            mb->post([weak_br]() {
-                if (auto br = weak_br.lock()) {
-                    lsquic_stream_t* st = nullptr;
-                    {
-                        std::lock_guard<std::mutex> lock(br->mutex);
-                        st = br->stream;
-                    }
-                    if (st) lsquic_stream_wantwrite(st, 1);
-                }
-            });
-        };
+        bridge->mailbox = sctx->impl->mailbox;
         if (consumed < sctx->req_buf.size()) {
             bridge->push_rx(sctx->req_buf.data() + consumed,
                             sctx->req_buf.size() - consumed);
@@ -1515,7 +1966,6 @@ struct Hy2Inbound::Impl {
     }
 
     void event_loop() {
-        uint8_t rx_buf[64 * 1024];
         while (!stopping.load(std::memory_order_acquire)) {
             drain_tasks();
             lsquic_engine_process_conns(engine);
@@ -1547,27 +1997,10 @@ struct Hy2Inbound::Impl {
                 mailbox->clear_armed();
             }
             if (pfds[0].revents & POLLIN) {
-                for (int batch = 0; batch < 32; ++batch) {
-                    sockaddr_storage peer{};
-                    socklen_t peer_len = sizeof(peer);
-                    ssize_t n = ::recvfrom(
-                        fd, rx_buf, sizeof(rx_buf), 0,
-                        reinterpret_cast<sockaddr*>(&peer), &peer_len);
-                    if (n <= 0) break;
-                    const uint8_t* pkt_ptr = rx_buf;
-                    size_t pkt_len = static_cast<size_t>(n);
-                    if (salamander.enabled()) {
-                        if (!salamander.decode_in_place(rx_buf, pkt_len, pkt_ptr,
-                                                        pkt_len)) {
-                            continue;
-                        }
-                    }
-                    lsquic_engine_packet_in(
-                        engine, pkt_ptr, pkt_len,
-                        reinterpret_cast<const sockaddr*>(&bind_addr),
-                        reinterpret_cast<const sockaddr*>(&peer),
-                        /*peer_ctx=*/this, 0);
-                }
+                hy2_recv_packets_io(
+                    fd, engine,
+                    reinterpret_cast<const sockaddr*>(&bind_addr),
+                    /*peer_ctx=*/this, salamander, udp_scratch);
             }
         }
 
@@ -1700,10 +2133,7 @@ bool Hy2Inbound::listen(const std::string& address, uint16_t port,
     }
     set_nosigpipe(impl_->fd);
     set_nonblocking(impl_->fd);
-    int rcv = 8 * 1024 * 1024;
-    ::setsockopt(impl_->fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
-    int snd = 8 * 1024 * 1024;
-    ::setsockopt(impl_->fd, SOL_SOCKET, SO_SNDBUF, &snd, sizeof(snd));
+    set_udp_socket_buffers(impl_->fd);
 
     if (::bind(impl_->fd, reinterpret_cast<const sockaddr*>(&impl_->bind_addr),
                impl_->bind_addr_len) < 0) {
@@ -1718,8 +2148,10 @@ bool Hy2Inbound::listen(const std::string& address, uint16_t port,
     settings.es_ext_http_prio = 0;
     settings.es_init_max_streams_bidi = 256;
     settings.es_init_max_data = 16 * 1024 * 1024;
-    settings.es_init_max_stream_data_bidi_remote = 4 * 1024 * 1024;
-    settings.es_init_max_stream_data_bidi_local = 4 * 1024 * 1024;
+    settings.es_init_max_stream_data_bidi_remote = 6 * 1024 * 1024;
+    settings.es_init_max_stream_data_bidi_local = 6 * 1024 * 1024;
+    settings.es_max_cfcw = 16 * 1024 * 1024;
+    settings.es_max_sfcw = 6 * 1024 * 1024;
     settings.es_ua = "kerlico/hy2";
 
     static const struct lsquic_stream_if kServerStreamIf = [] {
@@ -1873,10 +2305,7 @@ public:
         }
         set_nosigpipe(fd_);
         set_nonblocking(fd_);
-        int rcv = 4 * 1024 * 1024;
-        ::setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
-        int snd = 4 * 1024 * 1024;
-        ::setsockopt(fd_, SOL_SOCKET, SO_SNDBUF, &snd, sizeof(snd));
+        set_udp_socket_buffers(fd_);
 
         std::memset(&local_sa_, 0, sizeof(local_sa_));
         if (family_ == AF_INET) {
@@ -1912,7 +2341,9 @@ public:
         settings.es_init_max_streams_bidi = 256;
         settings.es_init_max_data = 16 * 1024 * 1024;
         settings.es_init_max_stream_data_bidi_local = 6 * 1024 * 1024;
-        settings.es_init_max_stream_data_bidi_remote = 4 * 1024 * 1024;
+        settings.es_init_max_stream_data_bidi_remote = 6 * 1024 * 1024;
+        settings.es_max_cfcw = 16 * 1024 * 1024;
+        settings.es_max_sfcw = 6 * 1024 * 1024;
         settings.es_ping_period = 15;
         settings.es_ping_without_streams = 1;
         settings.es_ua = "kerlico/hy2";
@@ -1985,8 +2416,7 @@ public:
         if (!req_frame.has_value()) return nullptr;
 
         auto bridge = std::make_shared<QuicTcpBridge>();
-        bridge->tx_buf.insert(bridge->tx_buf.end(), req_frame->begin(),
-                              req_frame->end());
+        bridge->tx_buf.push_back(req_frame->data(), req_frame->size());
 
         post_task([this, bridge]() {
             if (conn_closed_ || !conn_) {
@@ -2126,35 +2556,9 @@ private:
     static int send_packets(void* ctx, const struct lsquic_out_spec* specs,
                             unsigned count) {
         auto* self = static_cast<Hy2ClientSession*>(ctx);
-        int sent = 0;
-        std::vector<uint8_t> obfs_buf;
-        for (unsigned i = 0; i < count; ++i) {
-            socklen_t namelen = (specs[i].dest_sa->sa_family == AF_INET)
-                                    ? sizeof(sockaddr_in)
-                                    : sizeof(sockaddr_in6);
-            ssize_t n = -1;
-            if (self->salamander_.enabled()) {
-                self->salamander_.encode_iov(specs[i].iov, specs[i].iovlen,
-                                             obfs_buf);
-                n = ::sendto(self->fd_, obfs_buf.data(), obfs_buf.size(), 0,
-                             specs[i].dest_sa, namelen);
-            } else {
-                struct msghdr msg{};
-                msg.msg_name = const_cast<sockaddr*>(specs[i].dest_sa);
-                msg.msg_namelen = namelen;
-                msg.msg_iov = specs[i].iov;
-                msg.msg_iovlen = static_cast<int>(specs[i].iovlen);
-                n = ::sendmsg(self->fd_, &msg, 0);
-            }
-            if (n >= 0) {
-                ++sent;
-            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                break;
-            } else {
-                return -1;
-            }
-        }
-        return sent;
+        return hy2_send_packets_io(self->fd_, self->salamander_,
+                                   self->udp_scratch_, specs, count,
+                                   /*ignore_send_err=*/false);
     }
 
     static lsquic_conn_ctx_t* on_new_conn(void* stream_if_ctx,
@@ -2218,23 +2622,10 @@ private:
         sctx->bridge = bridge;
         self->active_tcp_bridges_.insert(bridge);
 
-        std::weak_ptr<QuicTcpBridge> weak_br = bridge;
-        auto mb = self->mailbox_;
         {
             std::lock_guard<std::mutex> lock(bridge->mutex);
             bridge->stream = s;
-            bridge->wake_write = [mb, weak_br]() {
-                mb->post([weak_br]() {
-                    if (auto br = weak_br.lock()) {
-                        lsquic_stream_t* st = nullptr;
-                        {
-                            std::lock_guard<std::mutex> l(br->mutex);
-                            st = br->stream;
-                        }
-                        if (st) lsquic_stream_wantwrite(st, 1);
-                    }
-                });
-            };
+            bridge->mailbox = self->mailbox_;
         }
         lsquic_stream_wantwrite(s, 1);
         lsquic_stream_wantread(s, 1);
@@ -2327,7 +2718,7 @@ private:
         }
 
         // Raw 0x401 TCP proxy stream:
-        uint8_t buf[32 * 1024];
+        uint8_t buf[64 * 1024];
         ssize_t n = lsquic_stream_read(s, buf, sizeof(buf));
         if (n < 0) {
             if (errno == EWOULDBLOCK || errno == EAGAIN) return;
@@ -2344,7 +2735,38 @@ private:
 
         if (sctx->resp_parsed) {
             if (sctx->bridge) {
-                sctx->bridge->push_rx(buf, static_cast<size_t>(n));
+                bool saw_eof = false;
+                bool saw_err = false;
+                {
+                    std::lock_guard<std::mutex> lock(sctx->bridge->mutex);
+                    sctx->bridge->rx_pipe.push_back(buf, static_cast<size_t>(n));
+                    for (int extra = 0;
+                         extra < 3 && static_cast<size_t>(n) == sizeof(buf);
+                         ++extra) {
+                        n = lsquic_stream_read(s, buf, sizeof(buf));
+                        if (n > 0) {
+                            sctx->bridge->rx_pipe.push_back(
+                                buf, static_cast<size_t>(n));
+                        } else if (n == 0) {
+                            saw_eof = true;
+                            break;
+                        } else {
+                            if (errno != EWOULDBLOCK && errno != EAGAIN) {
+                                saw_err = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+                sctx->bridge->rx_cv.notify_one();
+                if (saw_err) {
+                    sctx->bridge->mark_remote_eof(true);
+                    lsquic_stream_close(s);
+                } else if (saw_eof) {
+                    lsquic_stream_wantread(s, 0);
+                    lsquic_stream_shutdown(s, 0);
+                    sctx->bridge->mark_remote_eof(false);
+                }
             }
             return;
         }
@@ -2382,10 +2804,9 @@ private:
                 sctx->bridge->resp_ready = true;
                 sctx->bridge->resp_ok = true;
                 if (consumed < sctx->resp_buf.size()) {
-                    sctx->bridge->rx_pipe.insert(
-                        sctx->bridge->rx_pipe.end(),
-                        sctx->resp_buf.begin() + static_cast<long>(consumed),
-                        sctx->resp_buf.end());
+                    sctx->bridge->rx_pipe.push_back(
+                        sctx->resp_buf.data() + consumed,
+                        sctx->resp_buf.size() - consumed);
                 }
             }
             sctx->bridge->rx_cv.notify_all();
@@ -2485,7 +2906,6 @@ private:
     }
 
     void event_loop() {
-        uint8_t rx_buf[64 * 1024];
         while (alive_.load(std::memory_order_acquire) &&
                !conn_closed_atomic_.load(std::memory_order_acquire)) {
             drain_tasks();
@@ -2521,27 +2941,10 @@ private:
                 mailbox_->clear_armed();
             }
             if (pfds[0].revents & POLLIN) {
-                for (int batch = 0; batch < 32; ++batch) {
-                    sockaddr_storage peer{};
-                    socklen_t peer_len = sizeof(peer);
-                    ssize_t n = ::recvfrom(
-                        fd_, rx_buf, sizeof(rx_buf), 0,
-                        reinterpret_cast<sockaddr*>(&peer), &peer_len);
-                    if (n <= 0) break;
-                    const uint8_t* pkt_ptr = rx_buf;
-                    size_t pkt_len = static_cast<size_t>(n);
-                    if (salamander_.enabled()) {
-                        if (!salamander_.decode_in_place(rx_buf, pkt_len,
-                                                         pkt_ptr, pkt_len)) {
-                            continue;
-                        }
-                    }
-                    lsquic_engine_packet_in(
-                        engine_, pkt_ptr, pkt_len,
-                        reinterpret_cast<const sockaddr*>(&local_sa_),
-                        reinterpret_cast<const sockaddr*>(&peer),
-                        /*peer_ctx=*/this, 0);
-                }
+                hy2_recv_packets_io(
+                    fd_, engine_,
+                    reinterpret_cast<const sockaddr*>(&local_sa_),
+                    /*peer_ctx=*/this, salamander_, udp_scratch_);
             }
         }
 
@@ -2559,6 +2962,7 @@ private:
     socklen_t local_sa_len_{0};
     int family_{AF_INET};
     SalamanderCodec salamander_;
+    UdpIoScratch udp_scratch_;
 
     SSL_CTX* ssl_ctx_{nullptr};
     lsquic_engine_t* engine_{nullptr};
@@ -2591,13 +2995,13 @@ private:
     std::unordered_map<uint32_t, std::shared_ptr<UdpAssocQueue>> udp_assocs_;
 };
 
-class Hy2LandingTcpStream : public InboundStream {
+class Hy2ClientTcpStream : public InboundStream {
 public:
-    Hy2LandingTcpStream(std::shared_ptr<Hy2ClientSession> session,
-                        std::shared_ptr<QuicTcpBridge> bridge)
+    Hy2ClientTcpStream(std::shared_ptr<Hy2ClientSession> session,
+                       std::shared_ptr<QuicTcpBridge> bridge)
         : session_(std::move(session)), bridge_(std::move(bridge)) {}
 
-    ~Hy2LandingTcpStream() override { bridge_->request_fin(); }
+    ~Hy2ClientTcpStream() override { bridge_->request_fin(); }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         return bridge_->blocking_read(buffer, capacity);
@@ -2607,10 +3011,14 @@ public:
         return bridge_->blocking_write(data, length);
     }
 
+    void close_write() override { bridge_->request_fin(); }
+
 private:
     std::shared_ptr<Hy2ClientSession> session_;
     std::shared_ptr<QuicTcpBridge> bridge_;
 };
+
+using Hy2LandingTcpStream = Hy2ClientTcpStream;
 
 class Hy2LandingUdpStream : public InboundStream {
 public:

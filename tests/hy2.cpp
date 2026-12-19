@@ -545,9 +545,12 @@ int main() {
         auto stream = verified_land(Destination{"hy2-echo.test", echo_port, Transport::Tcp});
         assert(stream != nullptr);
 
-        std::vector<uint8_t> big(128 * 1024);
+        std::vector<uint8_t> big(2 * 1024 * 1024 + 137);
         for (size_t i = 0; i < big.size(); ++i) big[i] = uint8_t((i * 29 + 11) & 0xff);
-        std::thread writer([&]() { write_stream_all(*stream, big.data(), big.size()); });
+        std::thread writer([&]() {
+            write_stream_all(*stream, big.data(), big.size());
+            stream->close_write();
+        });
         std::vector<uint8_t> echoed(big.size());
         read_stream_exact(*stream, echoed.data(), echoed.size());
         writer.join();
