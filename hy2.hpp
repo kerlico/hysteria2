@@ -37,12 +37,25 @@ struct Hy2Account {
     std::string password;  // the Hysteria-Auth credential
 };
 
+enum class Hy2Congestion : uint8_t {
+    Bbr3 = 0,   // default: user-space BBRv3 (LSQUIC_CC_BBR3)
+    Bbr = 1,    // user-space BBRv1 (LSQUIC_CC_BBR)
+    Cubic = 2,  // user-space CUBIC (LSQUIC_CC_CUBIC)
+};
+
+enum class Hy2LossMode : uint8_t {
+    Regular = 0,  // LSQUIC_BBR3_LOSS_REGULAR
+    Medium = 1,   // LSQUIC_BBR3_LOSS_MEDIUM (default for lossy cross-border links)
+    High = 2,     // LSQUIC_BBR3_LOSS_HIGH
+};
+
 class Hy2Inbound {
 public:
     Hy2Inbound(std::string tag, Outbound& outbound, Stats& stats);
     ~Hy2Inbound();
 
     void set_obfs_password(std::string obfs_password);
+    void set_congestion(Hy2Congestion cc, Hy2LossMode loss_mode = Hy2LossMode::Medium);
 
     bool listen(const std::string& address, uint16_t port, const std::string& cert_pem,
                 const std::string& key_pem, bool allow_udp = true);
@@ -63,6 +76,8 @@ struct Hy2LandingConfig {
     std::string ca_pem;         // optional custom CA PEM
     std::string obfs_password;  // optional Salamander UDP obfs password (empty = none)
     std::shared_ptr<DnsResolver> dns;
+    Hy2Congestion congestion{Hy2Congestion::Bbr3};
+    Hy2LossMode loss_mode{Hy2LossMode::Medium};
 };
 
 LandFn make_hy2_landing(Hy2LandingConfig config);
@@ -77,6 +92,9 @@ struct PendingOutDatagram {
 
 void apply_hy2_plpmtu_settings(struct lsquic_engine_settings& settings, int family,
                                bool salamander_enabled);
+
+void apply_hy2_congestion_settings(struct lsquic_engine_settings& settings, Hy2Congestion cc,
+                                   Hy2LossMode loss_mode);
 
 ssize_t hy2_write_next_datagram(lsquic_conn_t* c, void* buf, size_t sz,
                                 std::deque<PendingOutDatagram>& dg_pending,

@@ -837,6 +837,36 @@ int main() {
         assert(s_off.es_base_plpmtu == 0);
         assert(s_off.es_max_plpmtu == 0);
 
+        // 9b2. User-space BBRv3 + loss-mode settings validation via lsquic_engine_check_settings.
+        {
+            char errbuf[256]{};
+            struct lsquic_engine_settings s_bbr3{};
+            lsquic_engine_init_settings(&s_bbr3, LSENG_HTTP_SERVER);
+            hy2_internal::apply_hy2_congestion_settings(s_bbr3, Hy2Congestion::Bbr3,
+                                                        Hy2LossMode::Medium);
+            assert(s_bbr3.es_cc_algo == LSQUIC_CC_BBR3);
+            assert(s_bbr3.es_bbr3_loss_mode == LSQUIC_BBR3_LOSS_MEDIUM);
+            assert(s_bbr3.es_pace_packets == 1);
+            assert(lsquic_engine_check_settings(&s_bbr3, LSENG_HTTP_SERVER, errbuf,
+                                                sizeof(errbuf)) == 0);
+
+            struct lsquic_engine_settings s_high{};
+            lsquic_engine_init_settings(&s_high, LSENG_HTTP);
+            hy2_internal::apply_hy2_congestion_settings(s_high, Hy2Congestion::Bbr3,
+                                                        Hy2LossMode::High);
+            assert(s_high.es_cc_algo == LSQUIC_CC_BBR3);
+            assert(s_high.es_bbr3_loss_mode == LSQUIC_BBR3_LOSS_HIGH);
+            assert(lsquic_engine_check_settings(&s_high, LSENG_HTTP, errbuf, sizeof(errbuf)) == 0);
+
+            struct lsquic_engine_settings s_bbr1{};
+            lsquic_engine_init_settings(&s_bbr1, LSENG_HTTP);
+            hy2_internal::apply_hy2_congestion_settings(s_bbr1, Hy2Congestion::Bbr,
+                                                        Hy2LossMode::Regular);
+            assert(s_bbr1.es_cc_algo == LSQUIC_CC_BBR);
+            assert(s_bbr1.es_bbr3_loss_mode == LSQUIC_BBR3_LOSS_REGULAR);
+            assert(lsquic_engine_check_settings(&s_bbr1, LSENG_HTTP, errbuf, sizeof(errbuf)) == 0);
+        }
+
         // 9c. rx_pipe QUIC flow-control backpressure pause & resume across 1.5 MiB transfer.
         auto bp_land = make_hy2_landing(Hy2LandingConfig{
             "127.0.0.1", hy2_port, "hy2-secret", "localhost", true, "", "", nullptr});

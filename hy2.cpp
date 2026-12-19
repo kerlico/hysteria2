@@ -1595,6 +1595,8 @@ struct Hy2Inbound::Impl {
     sockaddr_storage bind_addr{};
     socklen_t bind_addr_len{0};
     bool allow_udp{true};
+    Hy2Congestion congestion{Hy2Congestion::Bbr3};
+    Hy2LossMode loss_mode{Hy2LossMode::Medium};
     SalamanderCodec salamander;
     UdpIoScratch udp_scratch;
 
@@ -2200,6 +2202,11 @@ void Hy2Inbound::set_obfs_password(std::string obfs_password) {
     impl_->salamander.set_password(std::move(obfs_password));
 }
 
+void Hy2Inbound::set_congestion(Hy2Congestion cc, Hy2LossMode loss_mode) {
+    impl_->congestion = cc;
+    impl_->loss_mode = loss_mode;
+}
+
 bool Hy2Inbound::add_user(const Hy2Account& account) {
     if (account.email.empty() || account.password.empty()) return false;
     std::lock_guard<std::mutex> lock(impl_->users_mutex);
@@ -2302,6 +2309,7 @@ bool Hy2Inbound::listen(const std::string& address, uint16_t port,
     settings.es_max_sfcw = 512 * 1024;
     settings.es_ua = "kerlico/hy2";
     apply_hy2_plpmtu_settings(settings, family, impl_->salamander.enabled());
+    hy2_internal::apply_hy2_congestion_settings(settings, impl_->congestion, impl_->loss_mode);
 
     static const struct lsquic_stream_if kServerStreamIf = [] {
         struct lsquic_stream_if sif{};
@@ -2497,6 +2505,7 @@ public:
         settings.es_ping_without_streams = 1;
         settings.es_ua = "kerlico/hy2";
         apply_hy2_plpmtu_settings(settings, family_, salamander_.enabled());
+        hy2_internal::apply_hy2_congestion_settings(settings, cfg_.congestion, cfg_.loss_mode);
 
         static const struct lsquic_stream_if kClientStreamIf = [] {
             struct lsquic_stream_if sif{};
@@ -3329,6 +3338,35 @@ void apply_hy2_plpmtu_settings(struct lsquic_engine_settings& settings, int fami
         settings.es_base_plpmtu = kHy2BasePlpmtuV4;
         settings.es_max_plpmtu =
             static_cast<uint16_t>(kHy2MaxPlpmtuV4 - kSalamanderOverhead);
+    }
+}
+
+void apply_hy2_congestion_settings(struct lsquic_engine_settings& settings, Hy2Congestion cc,
+                                   Hy2LossMode loss_mode) {
+    settings.es_pace_packets = 1;
+    switch (cc) {
+        case Hy2Congestion::Bbr:
+            settings.es_cc_algo = LSQUIC_CC_BBR;
+            break;
+        case Hy2Congestion::Cubic:
+            settings.es_cc_algo = LSQUIC_CC_CUBIC;
+            break;
+        case Hy2Congestion::Bbr3:
+        default:
+            settings.es_cc_algo = LSQUIC_CC_BBR3;
+            break;
+    }
+    switch (loss_mode) {
+        case Hy2LossMode::Regular:
+            settings.es_bbr3_loss_mode = LSQUIC_BBR3_LOSS_REGULAR;
+            break;
+        case Hy2LossMode::High:
+            settings.es_bbr3_loss_mode = LSQUIC_BBR3_LOSS_HIGH;
+            break;
+        case Hy2LossMode::Medium:
+        default:
+            settings.es_bbr3_loss_mode = LSQUIC_BBR3_LOSS_MEDIUM;
+            break;
     }
 }
 
