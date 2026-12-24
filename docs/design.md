@@ -111,7 +111,7 @@ flowchart LR
 
 Inbound replies and landing requests share the same engine-thread writer. The first viable callback fixes the packet ID, fragment count and chunk size for the entire packet. Each call writes the header, address and one payload slice directly to the borrowed output buffer. The engine retains only the original packet and cursor between calls. A smaller budget requests another callback without advancing the cursor. If the peer rejects the required size, the writer skips the unsendable frame. Each frame fits within 1100 bytes including its header. Up to 255 fragments carry one payload of at most 65527 bytes. The engine assigns a monotonically increasing internal handle to each connection. A worker posts that handle with each UDP reply. Only the engine resolves it, and closing a connection retires the handle before releasing the context. This prevents a delayed callback from delivering a packet to a new connection at the same address. The 512-packet limit applies after mailbox delivery and excludes the active packet. Closing the connection releases both, even when the landing pool retains the session.
 
-After the TCP request or response is parsed, both engines use `lsquic_stream_readf` to append frame bytes directly to the receive ring. The callback holds the bridge mutex and accepts at most the remaining space below 256 KiB. A partial read leaves the suffix in QUIC, including any trailing FIN. A full ring pauses read interest until the consumer drains it below 128 KiB. The consumer drains accepted bytes before it observes EOF or a reset. The send ring exposes at most two spans to `lsquic_stream_writev`. Both rings grow in powers of two using `AlignedRawBuf`, copy only live bytes on growth and release blocks larger than 64 KiB when emptied.
+After parsing the TCP request or response, both engines read into a 64 KiB scratch buffer and append to the receive ring. Once the ring reaches 256 KiB the engine pauses read interest until the consumer drains it below 128 KiB. The consumer drains accepted bytes before observing EOF or a reset. The send ring exposes at most two spans to `lsquic_stream_writev`. Both rings release blocks larger than 64 KiB when emptied.
 
 ## 7. Configuration
 
@@ -140,7 +140,7 @@ Landing `settings`: `password` (required, alias `auth`), `serverName` (`sni`), `
 
 | Test | Covers |
 |---|---|
-| `hy2` | 1. official HTTP/3 auth wire check (233, headers, 404 masquerade, `Hysteria-UDP: false`); 2. inbound ↔ landing TCP relay (custom CA + SNI, hostname mismatch rejection, 2 MiB plus 137 bytes, paused reads with a short final frame and FIN, 0x01 TCPResponse on connect failure); 3. concurrent streams multiplexed on one landing; 4. UDP relay incl. 5000-byte multi-fragment datagrams, zero and changing callback budgets, packet ID wrap, 63/64-byte address boundaries, an exact fit and 255 fragments; 5. Salamander obfuscation (match works, mismatch fails cleanly) |
+| `hy2` | 1. official HTTP/3 auth wire check (233, headers, 404 masquerade, `Hysteria-UDP: false`); 2. inbound ↔ landing TCP relay (custom CA + SNI, hostname mismatch rejection, 2 MiB plus 137 bytes, paused reads with a short final frame and FIN, 0x01 TCPResponse on connect failure); 3. concurrent streams multiplexed on one landing; 4. UDP relay incl. 5000-byte multi-fragment datagrams, recycled connection addresses, zero and changing callback budgets, packet ID wrap, 63/64-byte address boundaries, an exact fit and 255 fragments; 5. Salamander obfuscation (match works, mismatch fails cleanly) |
 
 ## 10. Performance
 
@@ -152,5 +152,11 @@ The UDP writer microbenchmark compares the direct writer with commit 5f31c1e. In
 | 1200 B | 2621 | 670980 / 0 | 167.40 / 67.45 |
 | 5000 B | 629 | 402564 / 0 | 456.17 / 207.75 |
 | 65527 B | 48 | 374788 / 0 | 5363.44 / 2704.92 |
+
+The end-to-end check used one IPv4 loopback process with both QUIC peers, SDK outbound and traffic drivers on macOS arm64 (Release, Apple Clang 21, BBRv3, no Salamander). CPU cost includes user and system time divided by received payload bytes. Each sample lasted 10 seconds. The TCP sender wrote 32 KiB at a time and the UDP sender paced bursts of eight 1000-byte packets.
+
+At 1000 Mbit/s TCP uplink, replacing the receive scratch copy with `lsquic_stream_readf` and using non-zeroing rings increased mean CPU cost from 8.39 to 9.03 ns/B over five runs per version. At 500 Mbit/s the means were 8.83 and 12.66 ns/B over two runs each. Both versions used SDK `6b9a82a`. Both TCP changes were dropped. The slow-reader test still checks the last partial frame and EOF.
+
+At 1000 Mbit/s UDP uplink, three runs per version comparing `5f31c1e` and the direct writer in `a24453d` with the same SDK measured 18.83 and 15.81 ns/B respectively. Mean received rates were 962.42 and 992.56 Mbit/s. A separate single pair of runs reversed the throughput order (991.54 and 978.43 Mbit/s), so these measurements do not establish a throughput increase. The connection handle fix came after this comparison.
 
 See [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for the shared techniques and socket baselines.

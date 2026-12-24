@@ -1,5 +1,4 @@
 #include "hy2.hpp"
-#include "kerlico/core/fast_containers.hpp"
 #include "lsquic_raw.h"
 
 #include <lsquic.h>
@@ -976,7 +975,7 @@ public:
     void push_back(const uint8_t* data, size_t len) {
         if (len == 0) return;
         reserve_extra(len);
-        const size_t cap = buf_.capacity();
+        const size_t cap = buf_.size();
         const size_t mask = cap - 1;
         const size_t tail = (head_ + size_) & mask;
         const size_t first = std::min(len, cap - tail);
@@ -990,7 +989,7 @@ public:
     void prepend(const uint8_t* data, size_t len) {
         if (len == 0) return;
         reserve_extra(len);
-        const size_t cap = buf_.capacity();
+        const size_t cap = buf_.size();
         const size_t mask = cap - 1;
         head_ = (head_ - len) & mask;
         const size_t first = std::min(len, cap - head_);
@@ -1004,7 +1003,7 @@ public:
     size_t pop_front(uint8_t* out, size_t max_len) {
         const size_t take = std::min(max_len, size_);
         if (take == 0) return 0;
-        const size_t cap = buf_.capacity();
+        const size_t cap = buf_.size();
         const size_t first = std::min(take, cap - head_);
         std::memcpy(out, buf_.data() + head_, first);
         if (take > first) {
@@ -1017,25 +1016,25 @@ public:
     void clear() noexcept {
         head_ = 0;
         size_ = 0;
-        buf_.release();
+        std::vector<uint8_t>().swap(buf_);
     }
 
     void consume(size_t n) noexcept {
         if (n >= size_) {
             head_ = 0;
             size_ = 0;
-            if (buf_.capacity() > 64 * 1024) {
-                buf_.release();
+            if (buf_.size() > 64 * 1024) {
+                std::vector<uint8_t>().swap(buf_);
             }
             return;
         }
-        head_ = (head_ + n) & (buf_.capacity() - 1);
+        head_ = (head_ + n) & (buf_.size() - 1);
         size_ -= n;
     }
 
     int readable_iov(struct iovec out[2]) const noexcept {
         if (size_ == 0) return 0;
-        const size_t cap = buf_.capacity();
+        const size_t cap = buf_.size();
         const size_t first = std::min(size_, cap - head_);
         out[0].iov_base = const_cast<uint8_t*>(buf_.data() + head_);
         out[0].iov_len = first;
@@ -1050,25 +1049,25 @@ public:
 private:
     void reserve_extra(size_t extra) {
         const size_t needed = size_ + extra;
-        if (needed <= buf_.capacity()) return;
-        size_t new_cap = buf_.empty() ? (16 * 1024) : buf_.capacity();
+        if (needed <= buf_.size()) return;
+        size_t new_cap = buf_.empty() ? (16 * 1024) : buf_.size();
         while (new_cap < needed) {
             new_cap <<= 1;
         }
-        AlignedRawBuf grown(new_cap);
+        std::vector<uint8_t> grown(new_cap);
         if (size_ > 0) {
-            const size_t cap = buf_.capacity();
+            const size_t cap = buf_.size();
             const size_t first = std::min(size_, cap - head_);
             std::memcpy(grown.data(), buf_.data() + head_, first);
             if (size_ > first) {
                 std::memcpy(grown.data() + first, buf_.data(), size_ - first);
             }
         }
-        buf_ = std::move(grown);
+        buf_.swap(grown);
         head_ = 0;
     }
 
-    AlignedRawBuf buf_;
+    std::vector<uint8_t> buf_;
     size_t head_{0};
     size_t size_{0};
 };
@@ -1210,6 +1209,15 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
         });
     }
 
+    void push_rx(const uint8_t* data, size_t len) {
+        if (len == 0) return;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            rx_pipe.push_back(data, len);
+        }
+        rx_cv.notify_one();
+    }
+
     void mark_remote_eof(bool is_error) {
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -1331,50 +1339,6 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
         schedule_wantwrite_if_needed(mb);
     }
 };
-
-// lsquic lends each contiguous frame only for the synchronous readf call.
-// A short return leaves the suffix in QUIC until the worker drains the ring.
-void read_bridge_on_engine(lsquic_stream_t* s, QuicTcpBridge& bridge) {
-    struct ReadContext {
-        RingBuffer& ring;
-        bool fin{false};
-    } ctx{bridge.rx_pipe};
-    auto receive = [](void* ptr, const unsigned char* data, size_t len, int fin) {
-        auto& ctx = *static_cast<ReadContext*>(ptr);
-        const size_t take = std::min(len, kMaxStreamBacklog - ctx.ring.size());
-        ctx.ring.push_back(data, take);
-        ctx.fin = fin && take == len;
-        return take;
-    };
-
-    bool pause = false;
-    bool error = false;
-    bool eof = false;
-    {
-        std::lock_guard<std::mutex> lock(bridge.mutex);
-        if (bridge.rx_pipe.size() < kMaxStreamBacklog) {
-            const ssize_t n = lsquic_stream_readf(s, receive, &ctx);
-            if (n < 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) return;
-            error = n < 0;
-            eof = n == 0 || ctx.fin;
-        }
-        if (!error && !eof && bridge.rx_pipe.size() >= kMaxStreamBacklog) {
-            bridge.rx_paused = true;
-            pause = true;
-        }
-    }
-    if (error) {
-        bridge.mark_remote_eof(true);
-        lsquic_stream_close(s);
-    } else if (eof) {
-        lsquic_stream_wantread(s, 0);
-        lsquic_stream_shutdown(s, 0);
-        bridge.mark_remote_eof(false);
-    } else {
-        if (pause) lsquic_stream_wantread(s, 0);
-        bridge.rx_cv.notify_one();
-    }
-}
 
 void flush_bridge_on_engine(lsquic_stream_t* s,
                             const std::shared_ptr<QuicTcpBridge>& bridge,
@@ -1761,9 +1725,19 @@ struct Hy2Inbound::Impl {
         }
 
         // Raw Hysteria 2 0x401 bidirectional TCP stream (or unknown non-H3 bidi stream):
-        if (sctx->tcp_opened) {
-            if (sctx->bridge) read_bridge_on_engine(s, *sctx->bridge);
-            return;
+        if (sctx->tcp_opened && sctx->bridge) {
+            bool paused = false;
+            {
+                std::lock_guard<std::mutex> lock(sctx->bridge->mutex);
+                if (sctx->bridge->rx_pipe.size() >= kMaxStreamBacklog) {
+                    sctx->bridge->rx_paused = true;
+                    paused = true;
+                }
+            }
+            if (paused) {
+                lsquic_stream_wantread(s, 0);
+                return;
+            }
         }
 
         uint8_t buf[64 * 1024];
@@ -1781,6 +1755,53 @@ struct Hy2Inbound::Impl {
                 sctx->bridge->mark_remote_eof(false);
             } else {
                 lsquic_stream_close(s);
+            }
+            return;
+        }
+
+        if (sctx->tcp_opened) {
+            if (sctx->bridge) {
+                bool saw_eof = false;
+                bool saw_err = false;
+                bool pause_read = false;
+                {
+                    std::lock_guard<std::mutex> lock(sctx->bridge->mutex);
+                    sctx->bridge->rx_pipe.push_back(buf, static_cast<size_t>(n));
+                    for (int extra = 0;
+                         extra < 3 && static_cast<size_t>(n) == sizeof(buf) &&
+                         sctx->bridge->rx_pipe.size() < kMaxStreamBacklog;
+                         ++extra) {
+                        n = lsquic_stream_read(s, buf, sizeof(buf));
+                        if (n > 0) {
+                            sctx->bridge->rx_pipe.push_back(
+                                buf, static_cast<size_t>(n));
+                        } else if (n == 0) {
+                            saw_eof = true;
+                            break;
+                        } else {
+                            if (errno != EWOULDBLOCK && errno != EAGAIN) {
+                                saw_err = true;
+                            }
+                            break;
+                        }
+                    }
+                    if (!saw_eof && !saw_err &&
+                        sctx->bridge->rx_pipe.size() >= kMaxStreamBacklog) {
+                        sctx->bridge->rx_paused = true;
+                        pause_read = true;
+                    }
+                }
+                sctx->bridge->rx_cv.notify_one();
+                if (saw_err) {
+                    sctx->bridge->mark_remote_eof(true);
+                    lsquic_stream_close(s);
+                } else if (saw_eof) {
+                    lsquic_stream_wantread(s, 0);
+                    lsquic_stream_shutdown(s, 0);
+                    sctx->bridge->mark_remote_eof(false);
+                } else if (pause_read) {
+                    lsquic_stream_wantread(s, 0);
+                }
             }
             return;
         }
@@ -2815,9 +2836,19 @@ private:
         }
 
         // Raw 0x401 TCP proxy stream:
-        if (sctx->resp_parsed) {
-            if (sctx->bridge) read_bridge_on_engine(s, *sctx->bridge);
-            return;
+        if (sctx->resp_parsed && sctx->bridge) {
+            bool paused = false;
+            {
+                std::lock_guard<std::mutex> lock(sctx->bridge->mutex);
+                if (sctx->bridge->rx_pipe.size() >= kMaxStreamBacklog) {
+                    sctx->bridge->rx_paused = true;
+                    paused = true;
+                }
+            }
+            if (paused) {
+                lsquic_stream_wantread(s, 0);
+                return;
+            }
         }
 
         uint8_t buf[64 * 1024];
@@ -2832,6 +2863,53 @@ private:
             lsquic_stream_wantread(s, 0);
             lsquic_stream_shutdown(s, 0);
             if (sctx->bridge) sctx->bridge->mark_remote_eof(false);
+            return;
+        }
+
+        if (sctx->resp_parsed) {
+            if (sctx->bridge) {
+                bool saw_eof = false;
+                bool saw_err = false;
+                bool pause_read = false;
+                {
+                    std::lock_guard<std::mutex> lock(sctx->bridge->mutex);
+                    sctx->bridge->rx_pipe.push_back(buf, static_cast<size_t>(n));
+                    for (int extra = 0;
+                         extra < 3 && static_cast<size_t>(n) == sizeof(buf) &&
+                         sctx->bridge->rx_pipe.size() < kMaxStreamBacklog;
+                         ++extra) {
+                        n = lsquic_stream_read(s, buf, sizeof(buf));
+                        if (n > 0) {
+                            sctx->bridge->rx_pipe.push_back(
+                                buf, static_cast<size_t>(n));
+                        } else if (n == 0) {
+                            saw_eof = true;
+                            break;
+                        } else {
+                            if (errno != EWOULDBLOCK && errno != EAGAIN) {
+                                saw_err = true;
+                            }
+                            break;
+                        }
+                    }
+                    if (!saw_eof && !saw_err &&
+                        sctx->bridge->rx_pipe.size() >= kMaxStreamBacklog) {
+                        sctx->bridge->rx_paused = true;
+                        pause_read = true;
+                    }
+                }
+                sctx->bridge->rx_cv.notify_one();
+                if (saw_err) {
+                    sctx->bridge->mark_remote_eof(true);
+                    lsquic_stream_close(s);
+                } else if (saw_eof) {
+                    lsquic_stream_wantread(s, 0);
+                    lsquic_stream_shutdown(s, 0);
+                    sctx->bridge->mark_remote_eof(false);
+                } else if (pause_read) {
+                    lsquic_stream_wantread(s, 0);
+                }
+            }
             return;
         }
 
