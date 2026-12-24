@@ -111,6 +111,8 @@ flowchart LR
 
 Inbound replies and landing requests share the same engine-thread writer. The first viable callback fixes the packet ID, fragment count and chunk size for the entire packet. Each call writes the header, address and one payload slice directly to the borrowed output buffer. The engine retains only the original packet and cursor between calls. A smaller budget requests another callback without advancing the cursor. If the peer rejects the required size, the writer skips the unsendable frame. Each frame fits within 1100 bytes including its header. Up to 255 fragments carry one payload of at most 65527 bytes. The 512-packet limit applies after mailbox delivery and excludes the active packet. Closing the connection releases both, even when the landing pool retains the session.
 
+After the TCP request or response is parsed, both engines use `lsquic_stream_readf` to append frame bytes directly to the receive ring. The callback holds the bridge mutex and accepts at most the remaining space below 256 KiB. A partial read leaves the suffix in QUIC, including any trailing FIN. A full ring pauses read interest until the consumer drains it below 128 KiB. The consumer drains accepted bytes before it observes EOF or a reset. The send ring exposes at most two spans to `lsquic_stream_writev`. Both rings grow in powers of two using `AlignedRawBuf`, copy only live bytes on growth and release blocks larger than 64 KiB when emptied.
+
 ## 7. Configuration
 
 Inbound `settings` (`src/module.cpp`):
@@ -138,7 +140,7 @@ Landing `settings`: `password` (required, alias `auth`), `serverName` (`sni`), `
 
 | Test | Covers |
 |---|---|
-| `hy2` | 1. official HTTP/3 auth wire check (233, headers, 404 masquerade, `Hysteria-UDP: false`); 2. inbound ↔ landing TCP relay (custom CA + SNI, hostname mismatch rejection, 128 KB, 0x01 TCPResponse on connect failure); 3. concurrent streams multiplexed on one landing; 4. UDP relay incl. 5000-byte multi-fragment datagrams, zero and changing callback budgets, packet ID wrap, 63/64-byte address boundaries, an exact fit and 255 fragments; 5. Salamander obfuscation (match works, mismatch fails cleanly) |
+| `hy2` | 1. official HTTP/3 auth wire check (233, headers, 404 masquerade, `Hysteria-UDP: false`); 2. inbound ↔ landing TCP relay (custom CA + SNI, hostname mismatch rejection, 2 MiB plus 137 bytes, paused reads with a short final frame and FIN, 0x01 TCPResponse on connect failure); 3. concurrent streams multiplexed on one landing; 4. UDP relay incl. 5000-byte multi-fragment datagrams, zero and changing callback budgets, packet ID wrap, 63/64-byte address boundaries, an exact fit and 255 fragments; 5. Salamander obfuscation (match works, mismatch fails cleanly) |
 
 ## 10. Performance
 
