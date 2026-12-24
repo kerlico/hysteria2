@@ -755,51 +755,6 @@ std::optional<Hy2UdpFrameView> parse_hy2_udp_frame(const uint8_t* wire, size_t l
     return v;
 }
 
-std::vector<uint8_t> encode_hy2_udp_piece(uint32_t session_id, uint16_t packet_id,
-                                          uint8_t frag_id, uint8_t frag_count,
-                                          const std::string& address,
-                                          const uint8_t* payload, size_t payload_len) {
-    std::vector<uint8_t> out;
-    out.reserve(8 + varint_len(address.size()) + address.size() + payload_len);
-    out.push_back(static_cast<uint8_t>(session_id >> 24));
-    out.push_back(static_cast<uint8_t>(session_id >> 16));
-    out.push_back(static_cast<uint8_t>(session_id >> 8));
-    out.push_back(static_cast<uint8_t>(session_id));
-    out.push_back(static_cast<uint8_t>(packet_id >> 8));
-    out.push_back(static_cast<uint8_t>(packet_id));
-    out.push_back(frag_id);
-    out.push_back(frag_count);
-    write_varint(out, address.size());
-    out.insert(out.end(), address.begin(), address.end());
-    if (payload_len > 0) {
-        out.insert(out.end(), payload, payload + payload_len);
-    }
-    return out;
-}
-
-bool slice_hy2_udp_datagram(uint32_t session_id, uint16_t next_packet_id,
-                            const std::string& address, const uint8_t* payload,
-                            size_t payload_len, size_t max_dg_bytes,
-                            std::deque<std::vector<uint8_t>>& out_frames) {
-    if (payload_len > kMaxUdpPayload) return false;
-    max_dg_bytes = std::min<size_t>(max_dg_bytes, 1100);
-    size_t hdr_len = 8 + varint_len(address.size()) + address.size();
-    if (max_dg_bytes <= hdr_len) return false;
-    size_t chunk = std::max<size_t>(1, max_dg_bytes - hdr_len);
-    size_t count = (payload_len == 0) ? 1 : ((payload_len + chunk - 1) / chunk);
-    if (count > 255) return false;
-
-    uint16_t pid = (count == 1) ? 0 : next_packet_id;
-    for (size_t idx = 0; idx < count; ++idx) {
-        size_t start = idx * chunk;
-        size_t end = std::min(payload_len, start + chunk);
-        out_frames.push_back(encode_hy2_udp_piece(
-            session_id, pid, static_cast<uint8_t>(idx), static_cast<uint8_t>(count),
-            address, (end > start) ? (payload + start) : nullptr, end - start));
-    }
-    return true;
-}
-
 struct CompleteUdpDatagram {
     uint32_t session_id{};
     std::string address;
@@ -1606,13 +1561,14 @@ struct Hy2Inbound::Impl {
     std::mutex users_mutex;
     std::map<std::string, StoredHy2User> users;  // email -> user
 
-    std::set<ServerConnCtx*> conns;
+    hy2_internal::ConnectionTable<ServerConnCtx> conns;
 
     Impl(std::string tag_, Outbound& outbound_, Stats& stats_)
         : dispatch_refs(std::make_shared<Hy2ServerDispatchRefs>(
               std::move(tag_), outbound_, stats_)) {}
 
     struct ServerConnCtx {
+        uint64_t id{};
         Impl* impl{nullptr};
         lsquic_conn_t* conn{nullptr};
         bool authenticated{false};
@@ -1622,7 +1578,7 @@ struct Hy2Inbound::Impl {
         Hy2UdpReassembler reassembler;
         uint16_t next_packet_id{1};
         std::deque<PendingOutDatagram> dg_pending;
-        std::deque<std::vector<uint8_t>> dg_wire_frames;
+        hy2_internal::ActiveDatagram dg_active;
 
         struct UdpTargetEntry {
             std::shared_ptr<Hy2InboundUdpTargetStream> stream;
@@ -1686,7 +1642,7 @@ struct Hy2Inbound::Impl {
         auto* cctx = new ServerConnCtx();
         cctx->impl = self;
         cctx->conn = c;
-        self->conns.insert(cctx);
+        cctx->id = self->conns.insert(cctx);
         return reinterpret_cast<lsquic_conn_ctx_t*>(cctx);
     }
 
@@ -1695,7 +1651,7 @@ struct Hy2Inbound::Impl {
         if (!cctx) return;
         lsquic_conn_set_ctx(c, nullptr);
         if (cctx->impl) {
-            cctx->impl->conns.erase(cctx);
+            cctx->impl->conns.erase(cctx->id);
         }
         for (auto& [_, entry] : cctx->udp_targets) {
             if (entry.stream) entry.stream->close_input();
@@ -2003,21 +1959,19 @@ struct Hy2Inbound::Impl {
 
             Impl* impl_ptr = cctx->impl;
             auto mb = cctx->impl->mailbox;
-            ServerConnCtx* cctx_ptr = cctx;
+            const uint64_t id = cctx->id;
             uint32_t sid = complete->session_id;
             std::string reply_addr = complete->address;
             target_stream = std::make_shared<Hy2InboundUdpTargetStream>(
-                [mb, impl_ptr, cctx_ptr, sid, reply_addr](const uint8_t* data,
-                                                          size_t len) {
+                [mb, impl_ptr, id, sid, reply_addr](const uint8_t* data, size_t len) {
                     if (len > kMaxUdpPayload) return;
                     std::vector<uint8_t> copy(data, data + len);
-                    mb->post([impl_ptr, cctx_ptr, sid, reply_addr,
+                    mb->post([impl_ptr, id, sid, reply_addr,
                               payload = std::move(copy)]() mutable {
-                        if (impl_ptr->conns.count(cctx_ptr) == 0 ||
-                            !cctx_ptr->conn) {
+                        auto* cctx_ptr = impl_ptr->conns.find(id);
+                        if (!cctx_ptr || !cctx_ptr->conn || cctx_ptr->dg_pending.size() >= 512) {
                             return;
                         }
-                        if (cctx_ptr->dg_pending.size() >= 512) return;
                         cctx_ptr->dg_pending.push_back(PendingOutDatagram{
                             sid, reply_addr, std::move(payload)});
                         lsquic_conn_want_datagram_write(cctx_ptr->conn, 1);
@@ -2032,17 +1986,18 @@ struct Hy2Inbound::Impl {
             auto refs = cctx->impl->dispatch_refs;
             auto mb = cctx->impl->mailbox;
             Impl* impl_ptr = cctx->impl;
-            ServerConnCtx* cctx_ptr = cctx;
+            const uint64_t id = cctx->id;
             Handoff flow{refs->tag, cctx->user_email,
                          Destination{complete->host, complete->port,
                                      Transport::Udp},
                          target_stream};
-            std::thread([refs, mb, impl_ptr, cctx_ptr, map_key, target_stream,
+            std::thread([refs, mb, impl_ptr, id, map_key, target_stream,
                          flow = std::move(flow)]() mutable {
                 refs->outbound.dispatch_node(std::move(flow), refs->stats);
                 target_stream->close_input();
-                mb->post([impl_ptr, cctx_ptr, map_key, target_stream]() {
-                    if (impl_ptr->conns.count(cctx_ptr) == 0) return;
+                mb->post([impl_ptr, id, map_key, target_stream]() {
+                    auto* cctx_ptr = impl_ptr->conns.find(id);
+                    if (!cctx_ptr) return;
                     auto fit = cctx_ptr->udp_targets.find(map_key);
                     if (fit != cctx_ptr->udp_targets.end() &&
                         fit->second.stream == target_stream) {
@@ -2061,7 +2016,7 @@ struct Hy2Inbound::Impl {
             return -1;
         }
         return hy2_write_next_datagram(c, buf, sz, cctx->dg_pending,
-                                       cctx->dg_wire_frames, cctx->next_packet_id);
+                                       cctx->dg_active, cctx->next_packet_id);
     }
 
     bool respond_masquerade(lsquic_stream_t* s, const std::string& status_code) {
@@ -2156,7 +2111,7 @@ struct Hy2Inbound::Impl {
         // Shutdown all remaining connections on the engine thread before exit.
         drain_tasks();
         std::vector<lsquic_conn_t*> live_conns;
-        for (ServerConnCtx* cctx : conns) {
+        for (auto [_, cctx] : conns.live()) {
             if (cctx && cctx->conn) live_conns.push_back(cctx->conn);
         }
         for (lsquic_conn_t* c : live_conns) {
@@ -2685,6 +2640,10 @@ private:
         }
         pending_tcp_bridges_.clear();
 
+        // A closed landing can outlive the connection in the session pool.
+        dg_pending_.clear();
+        dg_active_ = {};
+
         for (auto& br : active_tcp_bridges_) {
             if (br) br->mark_engine_closed();
         }
@@ -3057,7 +3016,7 @@ private:
             return -1;
         }
         return hy2_write_next_datagram(c, buf, sz, self->dg_pending_,
-                                       self->dg_wire_frames_, self->next_packet_id_);
+                                       self->dg_active_, self->next_packet_id_);
     }
 
     void event_loop() {
@@ -3143,7 +3102,7 @@ private:
     Hy2UdpReassembler reassembler_;
     uint16_t next_packet_id_{1};
     std::deque<PendingOutDatagram> dg_pending_;
-    std::deque<std::vector<uint8_t>> dg_wire_frames_;
+    hy2_internal::ActiveDatagram dg_active_;
 
     std::atomic<uint32_t> next_udp_session_id_{1};
     std::mutex udp_mutex_;
@@ -3370,101 +3329,81 @@ void apply_hy2_congestion_settings(struct lsquic_engine_settings& settings, Hy2C
     }
 }
 
+size_t ActiveDatagram::frame_size() const {
+    if (empty()) return 0;
+    return header_size + std::min(chunk, packet.payload.size() - index * chunk);
+}
+
 ssize_t hy2_write_next_datagram(lsquic_conn_t* c, void* buf, size_t sz,
                                 std::deque<PendingOutDatagram>& dg_pending,
-                                std::deque<std::vector<uint8_t>>& dg_wire_frames,
-                                uint16_t& next_packet_id) {
-    while (dg_wire_frames.empty() && !dg_pending.empty()) {
-        const PendingOutDatagram& front = dg_pending.front();
-        const size_t hdr_len = 8 + varint_len(front.address.size()) + front.address.size();
-        const size_t min_chunk =
-            front.payload.empty() ? 0 : ((front.payload.size() + 254) / 255);
-        const size_t min_needed =
-            hdr_len + std::max<size_t>(min_chunk, front.payload.empty() ? 0 : 1);
-
-        // Permanently unsendable even at max Hy2 slice size (1100B): drop only this packet.
-        if (front.payload.size() > kMaxUdpPayload || min_needed > 1100) {
+                                ActiveDatagram& active, uint16_t& next_packet_id) {
+    constexpr size_t max_frame = 1100;
+    while (active.empty() && !dg_pending.empty()) {
+        auto& front = dg_pending.front();
+        const size_t header = 8 + varint_len(front.address.size()) + front.address.size();
+        const size_t size = front.payload.size();
+        // Reserve at least one byte after the header, even for an empty packet.
+        const size_t minimum = header + std::max<size_t>(1, (size + 254) / 255);
+        if (size > kMaxUdpPayload || minimum > max_frame) {
             dg_pending.pop_front();
             continue;
         }
-
-        const size_t full_single = hdr_len + front.payload.size();
-        const size_t min_viable =
-            (full_single <= 128)
-                ? full_single
-                : std::max<size_t>(min_needed, std::min<size_t>(128, full_single));
-
-        if (sz < min_viable) {
-            if (c) {
-                if (lsquic_conn_set_min_datagram_size(c, min_viable) != 0) {
-                    // Exceeds peer's advertised max_datagram_frame_size: drop only this packet.
-                    dg_pending.pop_front();
-                    continue;
-                }
-                lsquic_conn_want_datagram_write(c, 1);
-            }
-            return -1;
-        }
-
-        uint16_t pid = next_packet_id;
-        if (slice_hy2_udp_datagram(front.session_id, pid, front.address,
-                                   front.payload.data(), front.payload.size(), sz,
-                                   dg_wire_frames)) {
-            ++next_packet_id;
-            if (next_packet_id == 0) next_packet_id = 1;
-            dg_pending.pop_front();
-        } else {
-            if (sz >= 1100) {
+        const size_t viable = std::max(minimum, std::min<size_t>(128, header + size));
+        if (sz < viable) {
+            if (c && lsquic_conn_set_min_datagram_size(c, viable) != 0) {
                 dg_pending.pop_front();
                 continue;
             }
-            if (c) {
-                lsquic_conn_set_min_datagram_size(c, min_viable);
-                lsquic_conn_want_datagram_write(c, 1);
-            }
+            if (c) lsquic_conn_want_datagram_write(c, 1);
             return -1;
         }
+
+        const size_t chunk = std::min(sz, max_frame) - header;
+        const size_t count = size == 0 ? 1 : (size + chunk - 1) / chunk;
+        active.packet = std::move(front);
+        dg_pending.pop_front();
+        active.header_size = header;
+        active.chunk = chunk;
+        active.packet_id = count == 1 ? 0 : next_packet_id;
+        active.count = static_cast<uint8_t>(count);
+        if (++next_packet_id == 0) next_packet_id = 1;
     }
 
-    if (dg_wire_frames.empty()) {
-        if (c) {
-            lsquic_conn_set_min_datagram_size(c, 0);
-            lsquic_conn_want_datagram_write(c, 0);
-        }
-        return -1;
-    }
-
-    if (dg_wire_frames.front().size() > sz) {
-        if (dg_wire_frames.front().size() > 1150) {
-            dg_wire_frames.pop_front();
-        } else if (c) {
-            if (lsquic_conn_set_min_datagram_size(c, dg_wire_frames.front().size()) != 0) {
-                dg_wire_frames.pop_front();
-            } else {
-                lsquic_conn_want_datagram_write(c, 1);
-            }
-        }
-        if (dg_wire_frames.empty() && dg_pending.empty() && c) {
-            lsquic_conn_set_min_datagram_size(c, 0);
-            lsquic_conn_want_datagram_write(c, 0);
-        }
-        return -1;
-    }
-
-    const auto& frame = dg_wire_frames.front();
-    size_t flen = frame.size();
-    std::memcpy(buf, frame.data(), flen);
-    dg_wire_frames.pop_front();
-    if (c) {
-        lsquic_conn_set_min_datagram_size(
-            c, dg_wire_frames.empty() ? 0 : dg_wire_frames.front().size());
-        if (!dg_wire_frames.empty() || !dg_pending.empty()) {
+    const size_t len = active.frame_size();
+    if (len > sz) {
+        if (!c) return -1;
+        if (lsquic_conn_set_min_datagram_size(c, len) == 0) {
             lsquic_conn_want_datagram_write(c, 1);
-        } else {
-            lsquic_conn_want_datagram_write(c, 0);
+            return -1;
+        }
+        // The peer cannot accept this fragment. Skip only the rejected frame.
+    } else if (len) {
+        auto* out = static_cast<uint8_t*>(buf);
+        const auto& packet = active.packet;
+        const uint32_t sid = htonl(packet.session_id);
+        const uint16_t pid = htons(active.packet_id);
+        std::memcpy(out, &sid, sizeof(sid));
+        std::memcpy(out + 4, &pid, sizeof(pid));
+        out[6] = active.index;
+        out[7] = active.count;
+        // A 1100-byte frame admits only the one- and two-byte QUIC varints.
+        const size_t addr_size = packet.address.size();
+        if (addr_size >= 64) out[8] = static_cast<uint8_t>(0x40 | (addr_size >> 8));
+        const size_t addr_pos = active.header_size - addr_size;
+        out[addr_pos - 1] = static_cast<uint8_t>(addr_size);
+        std::memcpy(out + addr_pos, packet.address.data(), addr_size);
+        if (len > active.header_size) {
+            std::memcpy(out + active.header_size,
+                        packet.payload.data() + active.index * active.chunk,
+                        len - active.header_size);
         }
     }
-    return static_cast<ssize_t>(flen);
+    if (len && ++active.index == active.count) active = {};
+    if (c) {
+        lsquic_conn_set_min_datagram_size(c, active.frame_size());
+        lsquic_conn_want_datagram_write(c, !active.empty() || !dg_pending.empty());
+    }
+    return len && len <= sz ? static_cast<ssize_t>(len) : -1;
 }
 
 }  // namespace hy2_internal

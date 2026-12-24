@@ -84,10 +84,46 @@ LandFn make_hy2_landing(Hy2LandingConfig config);
 
 namespace hy2_internal {
 
+// Engine-thread only. Workers capture the numeric handle, never a context
+// address that an allocator can hand to a different connection after close.
+template<class Context>
+class ConnectionTable {
+public:
+    uint64_t insert(Context* ctx) {
+        const auto id = ++next_id_;
+        live_.emplace(id, ctx);
+        return id;
+    }
+    void erase(uint64_t id) { live_.erase(id); }
+    Context* find(uint64_t id) const {
+        auto it = live_.find(id);
+        return it == live_.end() ? nullptr : it->second;
+    }
+    const auto& live() const { return live_; }
+
+private:
+    uint64_t next_id_{};
+    std::map<uint64_t, Context*> live_;
+};
+
 struct PendingOutDatagram {
     uint32_t session_id{};
     std::string address;
     std::vector<uint8_t> payload;
+};
+
+// The engine owns one packet across callbacks. Freeze the split at the first
+// successful write, even if lsquic offers different budgets later.
+struct ActiveDatagram {
+    PendingOutDatagram packet;
+    size_t header_size{};
+    size_t chunk{};
+    uint16_t packet_id{};
+    uint8_t index{};
+    uint8_t count{};
+
+    bool empty() const { return count == 0; }
+    size_t frame_size() const;
 };
 
 void apply_hy2_plpmtu_settings(struct lsquic_engine_settings& settings, int family,
@@ -98,7 +134,7 @@ void apply_hy2_congestion_settings(struct lsquic_engine_settings& settings, Hy2C
 
 ssize_t hy2_write_next_datagram(lsquic_conn_t* c, void* buf, size_t sz,
                                 std::deque<PendingOutDatagram>& dg_pending,
-                                std::deque<std::vector<uint8_t>>& dg_wire_frames,
+                                ActiveDatagram& active,
                                 uint16_t& next_packet_id);
 
 }  // namespace hy2_internal
