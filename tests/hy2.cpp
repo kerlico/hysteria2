@@ -521,6 +521,21 @@ void check_datagram(size_t size, size_t address_size, size_t budget) {
 }  // namespace
 
 int main() {
+    // A delayed reply must never reach the next occupant of the same address.
+    {
+        hy2_internal::ConnectionTable<int> conns;
+        int slot = 0;
+        auto first = conns.insert(&slot);
+        auto deliver = [&conns, first]() {
+            if (auto* live = conns.find(first)) ++*live;
+        };
+        deliver();
+        assert(slot == 1);
+        conns.erase(first);
+        auto second = conns.insert(&slot);
+        deliver();
+        assert(slot == 1 && conns.find(second) == &slot);
+    }
     check_datagram(0, 63, 1100);
     check_datagram(1026, 64, 1440);  // Exactly 1100 bytes on the wire.
     check_datagram(1027, 64, 1100);

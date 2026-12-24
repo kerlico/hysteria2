@@ -1597,13 +1597,14 @@ struct Hy2Inbound::Impl {
     std::mutex users_mutex;
     std::map<std::string, StoredHy2User> users;  // email -> user
 
-    std::set<ServerConnCtx*> conns;
+    hy2_internal::ConnectionTable<ServerConnCtx> conns;
 
     Impl(std::string tag_, Outbound& outbound_, Stats& stats_)
         : dispatch_refs(std::make_shared<Hy2ServerDispatchRefs>(
               std::move(tag_), outbound_, stats_)) {}
 
     struct ServerConnCtx {
+        uint64_t id{};
         Impl* impl{nullptr};
         lsquic_conn_t* conn{nullptr};
         bool authenticated{false};
@@ -1677,7 +1678,7 @@ struct Hy2Inbound::Impl {
         auto* cctx = new ServerConnCtx();
         cctx->impl = self;
         cctx->conn = c;
-        self->conns.insert(cctx);
+        cctx->id = self->conns.insert(cctx);
         return reinterpret_cast<lsquic_conn_ctx_t*>(cctx);
     }
 
@@ -1686,7 +1687,7 @@ struct Hy2Inbound::Impl {
         if (!cctx) return;
         lsquic_conn_set_ctx(c, nullptr);
         if (cctx->impl) {
-            cctx->impl->conns.erase(cctx);
+            cctx->impl->conns.erase(cctx->id);
         }
         for (auto& [_, entry] : cctx->udp_targets) {
             if (entry.stream) entry.stream->close_input();
@@ -1937,21 +1938,19 @@ struct Hy2Inbound::Impl {
 
             Impl* impl_ptr = cctx->impl;
             auto mb = cctx->impl->mailbox;
-            ServerConnCtx* cctx_ptr = cctx;
+            const uint64_t id = cctx->id;
             uint32_t sid = complete->session_id;
             std::string reply_addr = complete->address;
             target_stream = std::make_shared<Hy2InboundUdpTargetStream>(
-                [mb, impl_ptr, cctx_ptr, sid, reply_addr](const uint8_t* data,
-                                                          size_t len) {
+                [mb, impl_ptr, id, sid, reply_addr](const uint8_t* data, size_t len) {
                     if (len > kMaxUdpPayload) return;
                     std::vector<uint8_t> copy(data, data + len);
-                    mb->post([impl_ptr, cctx_ptr, sid, reply_addr,
+                    mb->post([impl_ptr, id, sid, reply_addr,
                               payload = std::move(copy)]() mutable {
-                        if (impl_ptr->conns.count(cctx_ptr) == 0 ||
-                            !cctx_ptr->conn) {
+                        auto* cctx_ptr = impl_ptr->conns.find(id);
+                        if (!cctx_ptr || !cctx_ptr->conn || cctx_ptr->dg_pending.size() >= 512) {
                             return;
                         }
-                        if (cctx_ptr->dg_pending.size() >= 512) return;
                         cctx_ptr->dg_pending.push_back(PendingOutDatagram{
                             sid, reply_addr, std::move(payload)});
                         lsquic_conn_want_datagram_write(cctx_ptr->conn, 1);
@@ -1966,17 +1965,18 @@ struct Hy2Inbound::Impl {
             auto refs = cctx->impl->dispatch_refs;
             auto mb = cctx->impl->mailbox;
             Impl* impl_ptr = cctx->impl;
-            ServerConnCtx* cctx_ptr = cctx;
+            const uint64_t id = cctx->id;
             Handoff flow{refs->tag, cctx->user_email,
                          Destination{complete->host, complete->port,
                                      Transport::Udp},
                          target_stream};
-            std::thread([refs, mb, impl_ptr, cctx_ptr, map_key, target_stream,
+            std::thread([refs, mb, impl_ptr, id, map_key, target_stream,
                          flow = std::move(flow)]() mutable {
                 refs->outbound.dispatch_node(std::move(flow), refs->stats);
                 target_stream->close_input();
-                mb->post([impl_ptr, cctx_ptr, map_key, target_stream]() {
-                    if (impl_ptr->conns.count(cctx_ptr) == 0) return;
+                mb->post([impl_ptr, id, map_key, target_stream]() {
+                    auto* cctx_ptr = impl_ptr->conns.find(id);
+                    if (!cctx_ptr) return;
                     auto fit = cctx_ptr->udp_targets.find(map_key);
                     if (fit != cctx_ptr->udp_targets.end() &&
                         fit->second.stream == target_stream) {
@@ -2090,7 +2090,7 @@ struct Hy2Inbound::Impl {
         // Shutdown all remaining connections on the engine thread before exit.
         drain_tasks();
         std::vector<lsquic_conn_t*> live_conns;
-        for (ServerConnCtx* cctx : conns) {
+        for (auto [_, cctx] : conns.live()) {
             if (cctx && cctx->conn) live_conns.push_back(cctx->conn);
         }
         for (lsquic_conn_t* c : live_conns) {

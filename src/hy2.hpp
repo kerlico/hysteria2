@@ -84,6 +84,28 @@ LandFn make_hy2_landing(Hy2LandingConfig config);
 
 namespace hy2_internal {
 
+// Engine-thread only. Workers capture the numeric handle, never a context
+// address that an allocator can hand to a different connection after close.
+template<class Context>
+class ConnectionTable {
+public:
+    uint64_t insert(Context* ctx) {
+        const auto id = ++next_id_;
+        live_.emplace(id, ctx);
+        return id;
+    }
+    void erase(uint64_t id) { live_.erase(id); }
+    Context* find(uint64_t id) const {
+        auto it = live_.find(id);
+        return it == live_.end() ? nullptr : it->second;
+    }
+    const auto& live() const { return live_; }
+
+private:
+    uint64_t next_id_{};
+    std::map<uint64_t, Context*> live_;
+};
+
 struct PendingOutDatagram {
     uint32_t session_id{};
     std::string address;
