@@ -1,0 +1,134 @@
+# Hysteria 2 Design
+
+- Repository: `kerlico/hysteria2` (module `hysteria2`, config aliases `hy2`, `hysteria2`)
+- Role: server inbound and landing dialer
+- Interoperability: the official Hysteria 2 spec (apernet/hysteria `PROTOCOL.md`) and the official client
+- Upstream design: [kerlico/kerlico docs/architecture.md](https://github.com/kerlico/kerlico/blob/main/docs/architecture.md)
+
+## 1. Scope
+
+**Supported inbound**: Hysteria 2 over QUIC v1 + TLS 1.3 (ALPN `h3`) with RFC 9221 unreliable datagrams: HTTP/3 auth (`https://hysteria/auth`), TCP over raw QUIC bidirectional streams, UDP over QUIC datagrams with fragmentation and reassembly, optional Salamander UDP obfuscation, IPv4 and IPv6, multi-instance safe.
+**Supported landing**: `make_hy2_landing` with the same feature set, custom CA / SNI verification and congestion options.
+**Not supported**: Hysteria 1, QUIC v0, and port hopping (that is a client-side concern).
+
+## 2. Interoperability
+
+The reference is apernet/hysteria `PROTOCOL.md`. `tests/hy2.cpp` checks the official wire details end to end: the auth HTTP/3 response (status 233, `Hysteria-UDP`, `Hysteria-CC-RX`, `Hysteria-Padding`, 404 masquerade on a wrong password) and full TCP / UDP relay against the landing dialer.
+
+## 3. Architecture
+
+```mermaid
+flowchart TB
+    CLI["official Hysteria 2 client"]
+    subgraph IN["src/hy2.cpp · Hy2Inbound"]
+        AUTH["HTTP/3 POST /auth<br/>Hysteria-Auth / CC-RX / Padding"]
+        TCP["TCP over QUIC streams<br/>TCPRequest 0x401 / TCPResponse"]
+        UDP["UDPMessage datagrams<br/>session / packet / fragment"]
+        SAL["Salamander BLAKE2b-256<br/>UDP obfuscation"]
+    end
+    LSQ["lsquic (MIT, third_party/lsquic)<br/>via cmake/BuildLsquic.cmake"]
+    RAW["lsquic_raw.c<br/>raw-datagram / stream hooks"]
+    OUT["kerlico-outbound (SDK)"]
+    LAND["make_hy2_landing"]
+    RMT["remote Hysteria 2 server"]
+    CLI --> SAL --> LSQ
+    LSQ --> AUTH
+    AUTH --> TCP & UDP
+    LSQ <--> RAW
+    TCP -- "Handoff per stream" --> OUT
+    UDP -- "Handoff per session" --> OUT
+    OUT --> LAND --> RMT
+```
+
+| File | Role |
+|---|---|
+| `src/hy2.cpp/.hpp` | `Hy2Inbound` (auth, TCP streams, UDP datagrams, obfuscation, users) and `make_hy2_landing` |
+| `src/lsquic_raw.c/.h` | lsquic integration: RFC 9221 unreliable-datagram and raw-stream hooks |
+| `src/module.cpp` | `kerlico::modules::hysteria2()`: JSON → inbound / landing |
+| `third_party/lsquic` | lsquic (MIT), built once per build tree against the SDK's BoringSSL |
+| `cmake/BuildLsquic.cmake` | the `kerlico-quic` imported target |
+
+## 4. Wire format
+
+Auth: an HTTP/3 `POST https://hysteria/auth` with headers `Hysteria-Auth` (password), `Hysteria-CC-RX` (congestion control / receive rate) and `Hysteria-Padding`. Success replies with status `233` and a `Hysteria-UDP` header (`false` when UDP is disabled); a wrong password gets a `404` masquerade.
+
+TCP: each connection is a raw QUIC bidirectional stream. Client sends `TCPRequest (0x401)` with the target; the server answers `TCPResponse (0x00` ok / `0x01` error, sent from `report_connect(ok)`), then raw bytes both ways.
+
+UDP: QUIC unreliable datagrams (RFC 9221) carrying `UDPMessage`: `[session_id][packet_id][fragment_id][frag_total][ATYP target][payload]`, sliced client-side and reassembled server-side.
+
+Salamander (optional): all UDP packets (outer QUIC packets) obfuscated with a BLAKE2b-256-based stream keyed by `obfs_password`.
+
+## 5. Handshake and session lifecycle
+
+```mermaid
+sequenceDiagram
+    participant C as Hysteria 2 client
+    participant I as Hy2Inbound
+    participant O as Outbound
+    participant T as target
+    C->>I: QUIC + TLS 1.3 (ALPN h3) [+ Salamander]
+    C->>I: POST https://hysteria/auth (password)
+    alt password ok
+        I-->>C: 233 + Hysteria-UDP + Hysteria-CC-RX + Hysteria-Padding
+        loop TCP streams
+            C->>I: TCPRequest 0x401 (target)
+            I->>O: Handoff(tag, user, target)
+            O->>T: dial
+            I-->>C: TCPResponse 0x00, then raw bytes
+        end
+        loop UDP datagrams
+            C->>I: UDPMessage fragments (session, packet, frag)
+            I->>I: reassemble
+            I->>O: Handoff per session target
+        end
+    else wrong password
+        I-->>C: 404 masquerade
+    end
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> QUICHandshake
+    QUICHandshake --> Auth
+    Auth --> Serving : 233
+    Auth --> Masquerade : 404
+    Serving --> Serving : TCP streams + UDP sessions
+    Serving --> [*] : QUIC connection closes
+```
+
+## 6. Data plane
+
+QUIC terminates in lsquic; TCP streams become `Handoff`s on the SDK data plane, and UDP sessions keep per-session identity for sticky outbound choice. Congestion control is selected per node / endpoint: BBRv3 (default), BBR, or Cubic, plus a loss-mode envelope (`regular` / `medium` / `high`). Fragmented UDP datagrams are reassembled in bounded buffers.
+
+## 7. Configuration
+
+Inbound `settings` (`src/module.cpp`):
+
+| Key | Type | Default | Alias | Notes |
+|---|---|---|---|---|
+| `certificate` | string | required | `certificateFile` | inline PEM or file path |
+| `privateKey` | string | required | `keyFile` | inline PEM or file path |
+| `allowUdp` | bool | `true` | | `false` replies `Hysteria-UDP: false` |
+| `obfsPassword` | string | — | `obfs` | Salamander; empty = none |
+| `congestion` | string | `"bbr3"` | `cc` | `bbr3` / `bbr` / `cubic` |
+| `lossMode` | string | `"medium"` | `bbr3LossMode` | `regular` / `medium` / `high` |
+
+Per-user fields: `email`, `password` (alias `auth`).
+
+Landing `settings`: `password` (required, alias `auth`), `serverName` (`sni`), `insecure`, `ca` (`caCertificate`), `obfsPassword` (`obfs`), `congestion` (`cc`), `lossMode` (`bbr3LossMode`) — same types and defaults as the inbound keys.
+
+## 8. Security notes
+
+- A wrong password gets the 404 masquerade page, not an auth error.
+- `allowUdp: false` cleanly disables the UDP feature via the protocol's own header.
+- Passwords, `obfsPassword` and CA material never appear in logs, the API or error messages.
+
+## 9. Testing
+
+| Test | Covers |
+|---|---|
+| `hy2` | 1. official HTTP/3 auth wire check (233, headers, 404 masquerade, `Hysteria-UDP: false`); 2. inbound ↔ landing TCP relay (custom CA + SNI, hostname mismatch rejection, 128 KB, 0x01 TCPResponse on connect failure); 3. concurrent streams multiplexed on one landing; 4. UDP relay incl. 5000-byte multi-fragment datagrams; 5. Salamander obfuscation (match works, mismatch fails cleanly) |
+
+## 10. Performance
+
+QUIC termination dominates; the stream relay is the SDK data plane. See [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for the shared techniques and §6.5 for socket baselines. No Hysteria-2-specific baseline is published yet.

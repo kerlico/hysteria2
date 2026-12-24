@@ -13,9 +13,9 @@
 ///   - Multi-instance safe (no global engine state) and IPv4 + IPv6
 ///     (`IPV6_V6ONLY=1`) capable.
 
-#include "../../core/domain.hpp"
-#include "../../dns/dns.hpp"
-#include "../../outbound/outbound.hpp"
+#include "kerlico/core/domain.hpp"
+#include "kerlico/dns/dns.hpp"
+#include "kerlico/outbound/outbound.hpp"
 
 #include <lsquic.h>
 #include <openssl/ssl.h>

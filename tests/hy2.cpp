@@ -14,7 +14,7 @@
 //   7. Two simultaneous Hy2Inbound instances in one process (no global state).
 //   8. IPv6 (::1) Hy2Inbound <-> make_hy2_landing when ::1 is available.
 
-#include "../hy2.hpp"
+#include "hy2.hpp"
 
 #include <lsquic.h>
 #include <lsxpack_header.h>
@@ -479,11 +479,11 @@ private:
 }  // namespace
 
 int main() {
-    std::string cert = read_text_file(KERLICO_BINARY_DIR "/testdata/anytls-test.crt");
-    std::string key = read_text_file(KERLICO_BINARY_DIR "/testdata/anytls-test.key");
+    std::string cert = read_text_file(KERLICO_BINARY_DIR "/testdata/test-cert.crt");
+    std::string key = read_text_file(KERLICO_BINARY_DIR "/testdata/test-cert.key");
     if (cert.empty() || key.empty()) {
-        cert = read_text_file(KERLICO_SOURCE_DIR "/build/testdata/anytls-test.crt");
-        key = read_text_file(KERLICO_SOURCE_DIR "/build/testdata/anytls-test.key");
+        cert = read_text_file(KERLICO_SOURCE_DIR "/build/testdata/test-cert.crt");
+        key = read_text_file(KERLICO_SOURCE_DIR "/build/testdata/test-cert.key");
     }
     assert(!cert.empty() && !key.empty());
 
