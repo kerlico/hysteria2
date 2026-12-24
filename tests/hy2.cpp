@@ -865,6 +865,21 @@ int main() {
         assert(w > 64);
         assert(pending.empty() && active.empty());
 
+        // Clearing the queue cannot invalidate a partially emitted packet.
+        pending.push_back({7, "127.0.0.1:53", std::vector<uint8_t>(5000, 0x5a)});
+        pending.push_back({8, "127.0.0.1:53", std::vector<uint8_t>(20, 0x42)});
+        auto emit = [&](size_t budget) {
+            return hy2_internal::hy2_write_next_datagram(nullptr, out_buf, budget,
+                                                         pending, active, pid);
+        };
+        assert(emit(1100) == 1100 && out_buf[6] == 0);
+        pending.clear();
+        assert(emit(1) == -1);
+        assert(emit(1100) == 1100 && out_buf[6] == 1 && out_buf[1099] == 0x5a);
+        active = {};  // Disconnect while a packet still has three fragments.
+        assert(emit(1100) == -1);
+        assert(active.packet.payload.empty());
+
         // 9b. Salamander -8B PLPMTU adjustment (IPv6 min MTU 1280B, Ethernet 1500B).
         struct lsquic_engine_settings s_v6{};
         lsquic_engine_init_settings(&s_v6, LSENG_HTTP_SERVER);

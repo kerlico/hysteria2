@@ -2640,6 +2640,10 @@ private:
         }
         pending_tcp_bridges_.clear();
 
+        // A closed landing can outlive the connection in the session pool.
+        dg_pending_.clear();
+        dg_active_ = {};
+
         for (auto& br : active_tcp_bridges_) {
             if (br) br->mark_engine_closed();
         }
