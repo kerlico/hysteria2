@@ -54,7 +54,7 @@ Auth: an HTTP/3 `POST https://hysteria/auth` with headers `Hysteria-Auth` (passw
 
 TCP: each connection is a raw QUIC bidirectional stream. Client sends `TCPRequest (0x401)` with the target; the server answers `TCPResponse (0x00` ok / `0x01` error, sent from `report_connect(ok)`), then raw bytes both ways.
 
-UDP: QUIC unreliable datagrams (RFC 9221) carrying `UDPMessage`: `[session_id][packet_id][fragment_id][frag_total][ATYP target][payload]`, sliced client-side and reassembled server-side.
+UDP: QUIC unreliable datagrams (RFC 9221) carrying `UDPMessage`: `[session_id][packet_id][fragment_id][frag_total][QUIC varint address length][host:port or bracketed IPv6 with port][payload]`, fragmented and reassembled in both directions.
 
 Salamander (optional): all UDP packets (outer QUIC packets) obfuscated with a BLAKE2b-256-based stream keyed by `obfs_password`.
 
@@ -100,6 +100,17 @@ stateDiagram-v2
 
 QUIC terminates in lsquic; TCP streams become `Handoff`s on the SDK data plane, and UDP sessions keep per-session identity for sticky outbound choice. Congestion control is selected per node / endpoint: BBRv3 (default), BBR, or Cubic, plus a loss-mode envelope (`regular` / `medium` / `high`). Fragmented UDP datagrams are reassembled in bounded buffers.
 
+```mermaid
+flowchart LR
+    W["Worker-owned UDP bytes"] -->|copy once| M["Engine mailbox"]
+    M --> Q["Up to 512 queued packets"]
+    Q -->|move front| A["One active packet and fragment cursor"]
+    A -->|budget too small| A
+    A -->|one complete fragment| B["lsquic DATAGRAM output buffer"]
+```
+
+Inbound replies and landing requests share the same engine-thread writer. The first viable callback fixes the packet ID, fragment count and chunk size for the entire packet. Each call writes the header, address and one payload slice directly to the borrowed output buffer. The engine retains only the original packet and cursor between calls. A smaller budget requests another callback without advancing the cursor. If the peer rejects the required size, the writer skips the unsendable frame. Each frame fits within 1100 bytes including its header. Up to 255 fragments carry one payload of at most 65527 bytes. The 512-packet limit applies after mailbox delivery and excludes the active packet.
+
 ## 7. Configuration
 
 Inbound `settings` (`src/module.cpp`):
@@ -127,8 +138,17 @@ Landing `settings`: `password` (required, alias `auth`), `serverName` (`sni`), `
 
 | Test | Covers |
 |---|---|
-| `hy2` | 1. official HTTP/3 auth wire check (233, headers, 404 masquerade, `Hysteria-UDP: false`); 2. inbound ↔ landing TCP relay (custom CA + SNI, hostname mismatch rejection, 128 KB, 0x01 TCPResponse on connect failure); 3. concurrent streams multiplexed on one landing; 4. UDP relay incl. 5000-byte multi-fragment datagrams; 5. Salamander obfuscation (match works, mismatch fails cleanly) |
+| `hy2` | 1. official HTTP/3 auth wire check (233, headers, 404 masquerade, `Hysteria-UDP: false`); 2. inbound ↔ landing TCP relay (custom CA + SNI, hostname mismatch rejection, 128 KB, 0x01 TCPResponse on connect failure); 3. concurrent streams multiplexed on one landing; 4. UDP relay incl. 5000-byte multi-fragment datagrams, zero and changing callback budgets, packet ID wrap, 63/64-byte address boundaries, an exact fit and 255 fragments; 5. Salamander obfuscation (match works, mismatch fails cleanly) |
 
 ## 10. Performance
 
-QUIC termination dominates; the stream relay is the SDK data plane. See [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for the shared techniques and §6.5 for socket baselines. No Hysteria-2-specific baseline is published yet.
+The UDP writer microbenchmark compares the direct writer with commit 5f31c1e. In each batch, queue 128 packets for 127.0.0.1:53 and drain with 1100-byte callback budgets and a null connection. Count ordinary C++ allocations only during the drain. Time the entire loop, including queue construction, with process user and system CPU time. The table shows medians from five alternating Release runs on macOS arm64 with Apple Clang 21. These numbers exclude network I/O, the mailbox and QUIC processing.
+
+| Payload | Batches | Allocations before / after | CPU ns per packet before / after |
+|---|---:|---:|---:|
+| 1000 B | 3145 | 402564 / 0 | 102.47 / 61.92 |
+| 1200 B | 2621 | 670980 / 0 | 167.40 / 67.45 |
+| 5000 B | 629 | 402564 / 0 | 456.17 / 207.75 |
+| 65527 B | 48 | 374788 / 0 | 5363.44 / 2704.92 |
+
+See [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for the shared techniques and socket baselines.

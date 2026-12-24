@@ -20,6 +20,8 @@
 #include <lsxpack_header.h>
 #include <openssl/ssl.h>
 
+#include <algorithm>
+#include <array>
 #include <arpa/inet.h>
 #include <poll.h>
 #include <cassert>
@@ -476,9 +478,54 @@ private:
     bool connected_{false};
 };
 
+// Retry with less than one complete fragment between every pair of writes.
+void check_datagram(size_t size, size_t address_size, size_t budget) {
+    using namespace hy2_internal;
+    const std::string address = std::string(address_size - 3, 'a') + ":53";
+    const size_t header = 8 + (address_size < 64 ? 1 : 2) + address_size;
+    const size_t chunk = std::min<size_t>(budget, 1100) - header;
+    const size_t count = std::max<size_t>(1, (size + chunk - 1) / chunk);
+    std::vector<uint8_t> payload(size);
+    for (size_t i = 0; i < size; ++i) payload[i] = static_cast<uint8_t>(i * 17);
+    std::deque<PendingOutDatagram> pending{{0x12345678, address, payload},
+                                          {9, "x:53", {0xab}}};
+    ActiveDatagram active;
+    uint16_t pid = 65535;
+    std::array<uint8_t, 1500> out;
+    auto write = [&](size_t n) {
+        return hy2_write_next_datagram(nullptr, out.data(), n, pending, active, pid);
+    };
+    for (size_t i = 0; i < count; ++i) {
+        size_t offset = i * chunk;
+        size_t len = header + std::min(chunk, size - offset);
+        out.fill(0xee);
+        assert(write(0) == -1);
+        if (i) assert(write(len - 1) == -1);
+        assert(std::all_of(out.begin(), out.end(), [](uint8_t v) { return v == 0xee; }));
+        assert(write(i ? out.size() : budget) == static_cast<ssize_t>(len));
+        assert(pid == 1 && pending.size() == 1);
+        assert(out[0] == 0x12 && out[1] == 0x34 && out[2] == 0x56 && out[3] == 0x78);
+        assert(out[4] == (count == 1 ? 0 : 255) && out[5] == out[4]);
+        assert(out[6] == i && out[7] == count);
+        if (address_size >= 64) assert(out[8] == (0x40 | (address_size >> 8)));
+        assert(out[header - address_size - 1] == (address_size & 255));
+        assert(std::memcmp(out.data() + header - address_size, address.data(), address_size) == 0);
+        assert(std::equal(out.begin() + header, out.begin() + len, payload.begin() + offset));
+        assert(out[len] == 0xee);
+    }
+    assert(active.empty() && write(100) == 14);
+    assert(out[3] == 9 && out[13] == 0xab && pid == 2);
+    assert(write(1100) == -1 && pending.empty() && active.empty());
+}
+
 }  // namespace
 
 int main() {
+    check_datagram(0, 63, 1100);
+    check_datagram(1026, 64, 1440);  // Exactly 1100 bytes on the wire.
+    check_datagram(1027, 64, 1100);
+    check_datagram(65527, 300, 567);  // 255 fragments, 257 bytes per full fragment.
+
     std::string cert = read_text_file(KERLICO_BINARY_DIR "/testdata/test-cert.crt");
     std::string key = read_text_file(KERLICO_BINARY_DIR "/testdata/test-cert.key");
     if (cert.empty() || key.empty()) {
@@ -788,7 +835,7 @@ int main() {
     {
         // 9a. on_dg_write with tiny `sz` preserves `dg_pending` queue (never wipes it).
         std::deque<hy2_internal::PendingOutDatagram> pending;
-        std::deque<std::vector<uint8_t>> wire_frames;
+        hy2_internal::ActiveDatagram active;
         uint16_t pid = 1;
         pending.push_back({1, "127.0.0.1:53", std::vector<uint8_t>(600, 0x11)});
         pending.push_back({1, "127.0.0.1:53", std::vector<uint8_t>(100, 0x22)});
@@ -796,15 +843,15 @@ int main() {
 
         uint8_t out_buf[1200]{};
         assert(hy2_internal::hy2_write_next_datagram(nullptr, out_buf, /*sz=*/12, pending,
-                                                     wire_frames, pid) == -1);
+                                                     active, pid) == -1);
         assert(pending.size() == 3);
-        assert(wire_frames.empty());
+        assert(active.empty());
 
         // Once a full-MTU packet budget is available, all 3 datagrams emit cleanly.
         int emitted = 0;
-        while (!pending.empty() || !wire_frames.empty()) {
+        while (!pending.empty() || !active.empty()) {
             ssize_t w = hy2_internal::hy2_write_next_datagram(nullptr, out_buf, /*sz=*/1100,
-                                                              pending, wire_frames, pid);
+                                                              pending, active, pid);
             assert(w > 0);
             ++emitted;
         }
@@ -814,9 +861,9 @@ int main() {
         pending.push_back({1, "127.0.0.1:53", std::vector<uint8_t>(70000, 0xFF)});
         pending.push_back({1, "127.0.0.1:53", std::vector<uint8_t>(64, 0x44)});
         ssize_t w = hy2_internal::hy2_write_next_datagram(nullptr, out_buf, /*sz=*/1100, pending,
-                                                          wire_frames, pid);
+                                                          active, pid);
         assert(w > 64);
-        assert(pending.empty() && wire_frames.empty());
+        assert(pending.empty() && active.empty());
 
         // 9b. Salamander -8B PLPMTU adjustment (IPv6 min MTU 1280B, Ethernet 1500B).
         struct lsquic_engine_settings s_v6{};

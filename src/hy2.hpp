@@ -90,6 +90,20 @@ struct PendingOutDatagram {
     std::vector<uint8_t> payload;
 };
 
+// The engine owns one packet across callbacks. Freeze the split at the first
+// successful write, even if lsquic offers different budgets later.
+struct ActiveDatagram {
+    PendingOutDatagram packet;
+    size_t header_size{};
+    size_t chunk{};
+    uint16_t packet_id{};
+    uint8_t index{};
+    uint8_t count{};
+
+    bool empty() const { return count == 0; }
+    size_t frame_size() const;
+};
+
 void apply_hy2_plpmtu_settings(struct lsquic_engine_settings& settings, int family,
                                bool salamander_enabled);
 
@@ -98,7 +112,7 @@ void apply_hy2_congestion_settings(struct lsquic_engine_settings& settings, Hy2C
 
 ssize_t hy2_write_next_datagram(lsquic_conn_t* c, void* buf, size_t sz,
                                 std::deque<PendingOutDatagram>& dg_pending,
-                                std::deque<std::vector<uint8_t>>& dg_wire_frames,
+                                ActiveDatagram& active,
                                 uint16_t& next_packet_id);
 
 }  // namespace hy2_internal
