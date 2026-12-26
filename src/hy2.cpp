@@ -849,6 +849,7 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
     bool remote_eof{false};
     bool reset_error{false};
     bool fin_after_tx{false};
+    bool close_after_tx{false};
     bool engine_closed{false};
     bool rx_paused{false};
     bool adopted{false};
@@ -1047,6 +1048,21 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
         }
         schedule_wantwrite_if_needed(mb);
     }
+
+    void request_close_after_tx() {
+        std::shared_ptr<EngineMailbox> mb;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!engine_closed && !adopted) {
+                fin_after_tx = true;
+                close_after_tx = true;
+                if (stream && !write_queued.exchange(true, std::memory_order_acq_rel)) {
+                    mb = mailbox.lock();
+                }
+            }
+        }
+        schedule_wantwrite_if_needed(mb);
+    }
 };
 
 // Reads from `lsquic_stream_t*` into a `QuicTcpBridge` (using parked-reader
@@ -1058,9 +1074,11 @@ void drain_quic_stream_to_bridge(lsquic_stream_t* s,
     bool saw_err = false;
     bool pause_read = false;
     bool notify_one = false;
+    bool is_server_stream = false;
 
     {
         std::lock_guard<std::mutex> lock(bridge->mutex);
+        is_server_stream = (bridge->server_sctx != nullptr);
         if (bridge->rx_pipe.size() >= kMaxStreamBacklog) {
             bridge->rx_paused = true;
             pause_read = true;
@@ -1120,7 +1138,9 @@ void drain_quic_stream_to_bridge(lsquic_stream_t* s,
         lsquic_stream_close(s);
     } else if (saw_eof) {
         lsquic_stream_wantread(s, 0);
-        lsquic_stream_shutdown(s, 0);
+        if (!is_server_stream) {
+            lsquic_stream_shutdown(s, 0);
+        }
         bridge->mark_remote_eof(false);
     } else if (pause_read) {
         lsquic_stream_wantread(s, 0);
@@ -1134,6 +1154,7 @@ void flush_bridge_on_engine(lsquic_stream_t* s,
     bool wrote_any = false;
     bool wake_tx = false;
     bool should_fin = false;
+    bool should_close = false;
     bool still_pending = false;
     {
         std::lock_guard<std::mutex> lock(bridge->mutex);
@@ -1159,10 +1180,13 @@ void flush_bridge_on_engine(lsquic_stream_t* s,
         if (!still_pending && bridge->fin_after_tx && !fin_sent) {
             should_fin = true;
         }
+        if (!still_pending && bridge->close_after_tx && !bridge->adopted) {
+            should_close = true;
+        }
     }
     if (still_pending) {
         lsquic_stream_wantwrite(s, 1);
-    } else if (!should_fin) {
+    } else if (!should_fin && !should_close) {
         lsquic_stream_wantwrite(s, 0);
     }
     if (wrote_any) {
@@ -1176,6 +1200,9 @@ void flush_bridge_on_engine(lsquic_stream_t* s,
         lsquic_stream_flush(s);
         lsquic_stream_shutdown(s, 1);
     }
+    if (should_close) {
+        lsquic_stream_close(s);
+    }
 }
 
 class Hy2InboundTcpStream final : public InboundStream {
@@ -1185,7 +1212,7 @@ public:
 
     ~Hy2InboundTcpStream() override {
         if (!adopted_.load(std::memory_order_acquire)) {
-            bridge_->request_fin();
+            bridge_->request_close_after_tx();
         }
     }
 
@@ -1209,7 +1236,7 @@ public:
 
     void abort() override {
         if (!adopted_.load(std::memory_order_acquire)) {
-            bridge_->request_fin();
+            bridge_->request_close_after_tx();
         }
     }
 
@@ -1221,7 +1248,10 @@ public:
             std::lock_guard<std::mutex> lock(bridge_->mutex);
             if (bridge_->engine_closed) return;
             bridge_->tx_buf.prepend(frame.data(), frame.size());
-            if (!ok) bridge_->fin_after_tx = true;
+            if (!ok) {
+                bridge_->fin_after_tx = true;
+                bridge_->close_after_tx = true;
+            }
             if (bridge_->stream &&
                 !bridge_->write_queued.exchange(true, std::memory_order_acq_rel)) {
                 mb = bridge_->mailbox.lock();
@@ -1742,6 +1772,16 @@ struct Hy2Inbound::Impl {
 
     void update_tcp_poller_mask(ServerStreamCtx* sctx) noexcept {
         if (!sctx || sctx->adopted_fd < 0 || sctx->poller_token == 0) return;
+        if (sctx->downlink_eof && sctx->uplink_eof && sctx->uplink_ring.empty()) {
+            // Both TCP directions are shut down (`RCV_SHUTDOWN | SEND_SHUTDOWN`),
+            // which permanently reports `EPOLLHUP` on Linux even with `events == 0`.
+            // Detach from the poller while any trailing QUIC FIN drains via `on_write`.
+            poller.remove(sctx->poller_token);
+            poller_targets.erase(sctx->poller_token);
+            sctx->poller_token = 0;
+            sctx->poller_mask = 0;
+            return;
+        }
         uint32_t want = 0;
         if (!sctx->downlink_eof && sctx->stream) {
             if ((!sctx->bridge || sctx->bridge->tx_buf.empty()) &&
@@ -1840,14 +1880,19 @@ struct Hy2Inbound::Impl {
     // QUIC flow-control budget (`hy2_lsquic_stream_write_avail`). Zero user-space
     // intermediate ring buffer, natural TCP window backpressure when budget == 0!
     void pump_adopted_tcp_downlink(ServerStreamCtx* sctx) noexcept {
-        if (!sctx || sctx->adopted_fd < 0 || sctx->downlink_eof || !sctx->stream) return;
-        if (sctx->bridge && !sctx->bridge->tx_buf.empty()) {
+        if (!sctx || sctx->adopted_fd < 0 || !sctx->stream) return;
+        if (sctx->bridge && (!sctx->bridge->tx_buf.empty() ||
+                             (sctx->bridge->fin_after_tx && !sctx->fin_sent))) {
             flush_bridge_on_engine(sctx->stream, sctx->bridge, sctx->fin_sent);
             if (!sctx->bridge->tx_buf.empty()) {
                 lsquic_stream_wantwrite(sctx->stream, 1);
                 update_tcp_poller_mask(sctx);
                 return;
             }
+        }
+        if (sctx->downlink_eof) {
+            maybe_finish_adopted_tcp(sctx);
+            return;
         }
 
         // Cap per-stream per-turn QUIC UDP burst at 32 KiB (~24 QUIC packets) so
@@ -1960,7 +2005,10 @@ struct Hy2Inbound::Impl {
                 sctx->uplink_eof = true;
                 sctx->quic_rx_paused = false;
                 lsquic_stream_wantread(s, 0);
-                lsquic_stream_shutdown(s, 0);
+                // Keep `STREAM_U_READ_DONE` unset until `uplink_ring` drains:
+                // in lsquic, setting `STREAM_U_READ_DONE` when `STREAM_U_WRITE_DONE`
+                // is already set immediately fires `on_close` and would close
+                // `adopted_fd` before buffered uplink bytes flush to the target.
                 if (sctx->uplink_ring.empty() && !sctx->target_shut_wr) {
                     sctx->target_shut_wr = true;
                     (void)::shutdown(sctx->adopted_fd, SHUT_WR);
@@ -1981,6 +2029,7 @@ struct Hy2Inbound::Impl {
         if (cmd.fd < 0) return;
         ServerStreamCtx* sctx = nullptr;
         bool pre_eof = false;
+        bool pre_paused = false;
         {
             std::lock_guard<std::mutex> lock(cmd.bridge->mutex);
             sctx = static_cast<ServerStreamCtx*>(cmd.bridge->server_sctx);
@@ -2000,6 +2049,7 @@ struct Hy2Inbound::Impl {
                 cmd.bridge->rx_pipe.clear();
             }
             pre_eof = cmd.bridge->remote_eof;
+            pre_paused = cmd.bridge->rx_paused;
         }
 
         const uint64_t tok = next_poller_token++;
@@ -2033,10 +2083,15 @@ struct Hy2Inbound::Impl {
 
         if (!flush_adopted_tcp_uplink_ring(sctx)) return;
 
-        // If `QuicTcpBridge` had paused QUIC reads before adoption, re-enable if room remains.
-        if (!sctx->uplink_eof && sctx->uplink_ring.size() < kMaxStreamBacklog) {
-            sctx->quic_rx_paused = false;
-            lsquic_stream_wantread(sctx->stream, 1);
+        // If `QuicTcpBridge` had paused QUIC reads before adoption, re-enable if room remains,
+        // or carry `quic_rx_paused` over so `flush_adopted_tcp_uplink_ring` resumes later.
+        if (!sctx->uplink_eof) {
+            if (sctx->uplink_ring.size() < kMaxStreamBacklog) {
+                sctx->quic_rx_paused = false;
+                lsquic_stream_wantread(sctx->stream, 1);
+            } else if (pre_paused) {
+                sctx->quic_rx_paused = true;
+            }
         }
         // Immediately opportunistically drain any initial downlink bytes already waiting!
         pump_adopted_tcp_downlink(sctx);
@@ -2410,7 +2465,7 @@ struct Hy2Inbound::Impl {
             }
             pt = poller_targets.find(token);
             if (!pt) return;
-            if (mask & hy2_io::kEvRead) {
+            if ((mask & hy2_io::kEvRead) && !sctx->downlink_eof) {
                 pump_adopted_tcp_downlink(sctx);
                 return;
             }
@@ -2739,7 +2794,8 @@ struct Hy2Inbound::Impl {
             return;
         }
         if (sctx->adopted_fd >= 0) [[likely]] {
-            if (sctx->bridge && !sctx->bridge->tx_buf.empty()) {
+            if (sctx->bridge && (!sctx->bridge->tx_buf.empty() ||
+                                 (sctx->bridge->fin_after_tx && !sctx->fin_sent))) {
                 flush_bridge_on_engine(s, sctx->bridge, sctx->fin_sent);
                 if (!sctx->bridge->tx_buf.empty()) return;
             }

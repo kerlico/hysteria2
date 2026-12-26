@@ -1093,6 +1093,74 @@ int main() {
         assert(client_got_down == expected_down);
         slow_s.reset();
 
+        // 10b2. Regression: target sends immediate short reply + `SHUT_WR`
+        //       (`downlink_eof` -> `lsquic_stream_shutdown(s, 1)`) while client
+        //       finishes writing 384 KiB + QUIC FIN (`uplink_eof`) before target
+        //       begins draining its small `SO_RCVBUF`. `on_close` must NOT fire
+        //       until every buffered byte in `uplink_ring` has flushed to `cfd`.
+        {
+            uint16_t half_port = free_tcp_port(AF_INET);
+            constexpr size_t kUpBytes = 700 * 1024 + 53;
+            std::vector<uint8_t> exp_up2(kUpBytes);
+            for (size_t i = 0; i < kUpBytes; ++i) {
+                exp_up2[i] = static_cast<uint8_t>((i * 19 + 3) & 0xFF);
+            }
+            const std::string exp_down2 = "short-downlink-reply-then-fin";
+            std::vector<uint8_t> got_up2;
+            std::atomic<bool> client_done{false};
+
+            std::thread half_origin([&]() {
+                int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+                int yes = 1;
+                ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+                int tiny_buf = 4096;
+                ::setsockopt(lfd, SOL_SOCKET, SO_RCVBUF, &tiny_buf, sizeof(tiny_buf));
+                sockaddr_in sa{};
+                sa.sin_family = AF_INET;
+                sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                sa.sin_port = htons(half_port);
+                assert(::bind(lfd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0);
+                assert(::listen(lfd, 4) == 0);
+                int cfd = ::accept(lfd, nullptr, nullptr);
+                assert(cfd >= 0);
+                ::setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &tiny_buf, sizeof(tiny_buf));
+
+                assert(::send(cfd, exp_down2.data(), exp_down2.size(), 0) ==
+                       static_cast<ssize_t>(exp_down2.size()));
+                ::shutdown(cfd, SHUT_WR);
+
+                while (!client_done.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+                uint8_t rbuf[16384];
+                for (;;) {
+                    ssize_t r = ::recv(cfd, rbuf, sizeof(rbuf), 0);
+                    if (r <= 0) break;
+                    got_up2.insert(got_up2.end(), rbuf, rbuf + r);
+                }
+                ::close(cfd);
+                ::close(lfd);
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+            auto hs = slow_land(Destination{"127.0.0.1", half_port, Transport::Tcp});
+            assert(hs != nullptr);
+            write_stream_all(*hs, exp_up2.data(), exp_up2.size());
+            hs->close_write();
+
+            std::vector<uint8_t> got_down2(exp_down2.size());
+            read_stream_exact(*hs, got_down2.data(), got_down2.size());
+            assert(std::string(got_down2.begin(), got_down2.end()) == exp_down2);
+            uint8_t eof2 = 0;
+            assert(hs->read(&eof2, 1) == 0);
+            client_done.store(true, std::memory_order_release);
+
+            half_origin.join();
+            assert(got_up2 == exp_up2);
+        }
+
         // 10c. Native adopted UDP: >2 targets on one session/connection (exercising
         //      2-way MRU eviction + FlatHashMap fallback), 0-byte datagram, and
         //      32000-byte jumbo UDP reply (exercising 2-iovec `recvmsg` spill buffer).
