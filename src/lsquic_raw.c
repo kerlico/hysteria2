@@ -58,6 +58,11 @@ int hy2_lsquic_stream_is_raw(const lsquic_stream_t* stream) {
     return (stream->sm_bflags & SMBF_USE_HEADERS) == 0;
 }
 
+size_t hy2_lsquic_stream_write_avail(lsquic_stream_t* stream) {
+    if (!stream || !stream->sm_write_avail) return 0;
+    return stream->sm_write_avail(stream);
+}
+
 static int hy2_autodetect_readable(struct lsquic_stream* stream) {
     struct data_frame* df =
         stream->data_in->di_if->di_get_frame(stream->data_in, 0);

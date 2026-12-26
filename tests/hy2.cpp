@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <fcntl.h>
 #include <map>
 #include <mutex>
 #include <netinet/in.h>
@@ -109,20 +110,22 @@ uint16_t free_udp_port(int family = AF_INET) {
 }
 
 uint16_t start_tcp_echo(bool close_after_first_read = false) {
-    uint16_t port = free_tcp_port(AF_INET);
-    std::thread([port, close_after_first_read]() {
-        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        int yes = 1;
-        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = htons(port);
-        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
-            ::listen(fd, 32) < 0) {
-            ::close(fd);
-            return;
-        }
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    int yes = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    sockaddr_in bound{};
+    socklen_t blen = sizeof(bound);
+    assert(::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
+    const uint16_t port = ntohs(bound.sin_port);
+    assert(::listen(fd, 64) == 0);
+
+    std::thread([fd, close_after_first_read]() {
         for (;;) {
             int client = ::accept(fd, nullptr, nullptr);
             if (client < 0) break;
@@ -144,22 +147,23 @@ uint16_t start_tcp_echo(bool close_after_first_read = false) {
         }
         ::close(fd);
     }).detach();
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
     return port;
 }
 
 uint16_t start_udp_echo() {
-    uint16_t port = free_udp_port(AF_INET);
-    std::thread([port]() {
-        int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = htons(port);
-        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-            ::close(fd);
-            return;
-        }
+    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    assert(fd >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    sockaddr_in bound{};
+    socklen_t blen = sizeof(bound);
+    assert(::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
+    const uint16_t port = ntohs(bound.sin_port);
+
+    std::thread([fd]() {
         uint8_t buffer[65535];
         for (;;) {
             sockaddr_in peer{};
@@ -171,7 +175,6 @@ uint16_t start_udp_echo() {
         }
         ::close(fd);
     }).detach();
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
     return port;
 }
 
@@ -973,6 +976,382 @@ int main() {
         assert(bp_stream->read(&extra, 1) == 0);
         writer.join();
         assert(got == big);
+    }
+
+    // 10. Engine-integrated native TCP/UDP adoption, backpressure, sniffing,
+    //     2-hop landing fallback chain, user revocation, and zero FD leak checks.
+    {
+        // 10a. Protocol sniffing (`NodeRoute{.sniff = true}` -> PrebufferedStream
+        //      `initial_uplink` preservation into adopted native TCP socket + Stats).
+        Stats sniff_stats;
+        Outbound sniff_outbound;
+        {
+            DnsConfig dns_cfg;
+            dns_cfg.hosts["hy2-echo.test"] = {"127.0.0.1"};
+            sniff_outbound.set_dns(std::make_shared<DnsResolver>(dns_cfg));
+            NodeRoute nr;
+            nr.sniff = true;
+            sniff_outbound.set_node_route("hy2-sniff-node", std::move(nr));
+        }
+        uint16_t sniff_hy2_port = free_udp_port(AF_INET);
+        Hy2Inbound sniff_inbound("hy2-sniff-node", sniff_outbound, sniff_stats);
+        assert(sniff_inbound.add_user({"sniff@example", "sniff-pass"}));
+        assert(sniff_inbound.listen("127.0.0.1", sniff_hy2_port, cert, key, true));
+
+        auto sniff_land = make_hy2_landing(Hy2LandingConfig{
+            "127.0.0.1", sniff_hy2_port, "sniff-pass", "localhost", true, "", "", nullptr});
+        auto ss = sniff_land(Destination{"127.0.0.1", echo_port, Transport::Tcp});
+        assert(ss != nullptr);
+
+        std::string http_hdr = "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        std::vector<uint8_t> sniff_payload(512 * 1024 + 77);
+        std::memcpy(sniff_payload.data(), http_hdr.data(), http_hdr.size());
+        for (size_t i = http_hdr.size(); i < sniff_payload.size(); ++i) {
+            sniff_payload[i] = static_cast<uint8_t>((i * 31 + 7) & 0xFF);
+        }
+        std::thread sw([&]() {
+            write_stream_all(*ss, sniff_payload.data(), sniff_payload.size());
+            ss->close_write();
+        });
+        std::vector<uint8_t> sniff_echoed(sniff_payload.size());
+        read_stream_exact(*ss, sniff_echoed.data(), sniff_echoed.size());
+        sw.join();
+        assert(sniff_echoed == sniff_payload);
+        ss.reset();
+
+        auto snap = sniff_stats.snapshot();
+        assert(snap["user>>>sniff@example>>>traffic>>>uplink"] == sniff_payload.size());
+        assert(snap["user>>>sniff@example>>>traffic>>>downlink"] == sniff_payload.size());
+
+        // 10b. Slow-target TCP uplink backpressure (`uplink_ring` + `kEvWrite` +
+        //      `quic_rx_paused`), half-close (`SHUT_WR`), and downlink flow-control
+        //      budget pause/resume (`hy2_lsquic_stream_write_avail == 0`).
+        int slow_lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(slow_lfd >= 0);
+        {
+            int yes = 1;
+            ::setsockopt(slow_lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+            int small_buf = 16384;
+            ::setsockopt(slow_lfd, SOL_SOCKET, SO_RCVBUF, &small_buf, sizeof(small_buf));
+            sockaddr_in sa{};
+            sa.sin_family = AF_INET;
+            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            sa.sin_port = 0;
+            assert(::bind(slow_lfd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0);
+            assert(::listen(slow_lfd, 4) == 0);
+        }
+        sockaddr_in slow_bound{};
+        socklen_t slow_blen = sizeof(slow_bound);
+        assert(::getsockname(slow_lfd, reinterpret_cast<sockaddr*>(&slow_bound), &slow_blen) == 0);
+        const uint16_t slow_tcp_port = ntohs(slow_bound.sin_port);
+
+        constexpr size_t kSlowBytes = 1536 * 1024 + 91;
+        std::vector<uint8_t> expected_up(kSlowBytes);
+        std::vector<uint8_t> expected_down(kSlowBytes);
+        for (size_t i = 0; i < kSlowBytes; ++i) {
+            expected_up[i] = static_cast<uint8_t>((i * 13 + 5) & 0xFF);
+            expected_down[i] = static_cast<uint8_t>((i * 41 + 19) & 0xFF);
+        }
+        std::vector<uint8_t> server_got_up;
+        std::thread slow_origin([slow_lfd, &expected_down, &server_got_up]() {
+            int cfd = ::accept(slow_lfd, nullptr, nullptr);
+            assert(cfd >= 0);
+            int small_buf = 16384;
+            ::setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &small_buf, sizeof(small_buf));
+
+            // Blast downlink concurrently while delaying uplink reads by 100 ms!
+            std::thread down_sender([cfd, &expected_down]() {
+                size_t off = 0;
+                while (off < expected_down.size()) {
+                    ssize_t w = ::send(cfd, expected_down.data() + off,
+                                       std::min<size_t>(65536, expected_down.size() - off), 0);
+                    if (w <= 0) break;
+                    off += static_cast<size_t>(w);
+                }
+                ::shutdown(cfd, SHUT_WR);
+            });
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            uint8_t rbuf[16384];
+            for (;;) {
+                ssize_t r = ::recv(cfd, rbuf, sizeof(rbuf), 0);
+                if (r <= 0) break;
+                server_got_up.insert(server_got_up.end(), rbuf, rbuf + r);
+            }
+            down_sender.join();
+            ::close(cfd);
+            ::close(slow_lfd);
+        });
+
+        auto slow_land = make_hy2_landing(Hy2LandingConfig{
+            "127.0.0.1", hy2_port, "hy2-secret", "localhost", true, "", "", nullptr});
+        auto slow_s = slow_land(Destination{"127.0.0.1", slow_tcp_port, Transport::Tcp});
+        assert(slow_s != nullptr);
+        std::thread slow_up_writer([&]() {
+            write_stream_all(*slow_s, expected_up.data(), expected_up.size());
+            slow_s->close_write();
+        });
+        // Delay client downlink reading so server hits `hy2_lsquic_stream_write_avail == 0`.
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::vector<uint8_t> client_got_down(kSlowBytes);
+        read_stream_exact(*slow_s, client_got_down.data(), client_got_down.size());
+        uint8_t eof_b = 0;
+        assert(slow_s->read(&eof_b, 1) == 0);
+        slow_up_writer.join();
+        slow_origin.join();
+        assert(server_got_up == expected_up);
+        assert(client_got_down == expected_down);
+        slow_s.reset();
+
+        // 10b2. Regression: target sends immediate short reply + `SHUT_WR`
+        //       (`downlink_eof` -> `lsquic_stream_shutdown(s, 1)`) while client
+        //       finishes writing 700 KiB + QUIC FIN (`uplink_eof`) before target
+        //       begins draining its small `SO_RCVBUF`. `on_close` must NOT fire
+        //       until every buffered byte in `uplink_ring` has flushed to `cfd`.
+        {
+            int half_lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+            assert(half_lfd >= 0);
+            int yes = 1;
+            ::setsockopt(half_lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+            int tiny_buf = 4096;
+            ::setsockopt(half_lfd, SOL_SOCKET, SO_RCVBUF, &tiny_buf, sizeof(tiny_buf));
+            sockaddr_in sa{};
+            sa.sin_family = AF_INET;
+            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            sa.sin_port = 0;
+            assert(::bind(half_lfd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0);
+            assert(::listen(half_lfd, 4) == 0);
+            sockaddr_in half_bound{};
+            socklen_t half_blen = sizeof(half_bound);
+            assert(::getsockname(half_lfd, reinterpret_cast<sockaddr*>(&half_bound),
+                                 &half_blen) == 0);
+            const uint16_t half_port = ntohs(half_bound.sin_port);
+
+            constexpr size_t kUpBytes = 700 * 1024 + 53;
+            std::vector<uint8_t> exp_up2(kUpBytes);
+            for (size_t i = 0; i < kUpBytes; ++i) {
+                exp_up2[i] = static_cast<uint8_t>((i * 19 + 3) & 0xFF);
+            }
+            const std::string exp_down2 = "short-downlink-reply-then-fin";
+            std::vector<uint8_t> got_up2;
+            std::atomic<bool> client_done{false};
+
+            std::thread half_origin([half_lfd, tiny_buf, &exp_down2, &got_up2, &client_done]() {
+                int cfd = ::accept(half_lfd, nullptr, nullptr);
+                assert(cfd >= 0);
+                ::setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &tiny_buf, sizeof(tiny_buf));
+
+                assert(::send(cfd, exp_down2.data(), exp_down2.size(), 0) ==
+                       static_cast<ssize_t>(exp_down2.size()));
+                ::shutdown(cfd, SHUT_WR);
+
+                while (!client_done.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+                uint8_t rbuf[16384];
+                for (;;) {
+                    ssize_t r = ::recv(cfd, rbuf, sizeof(rbuf), 0);
+                    if (r <= 0) break;
+                    got_up2.insert(got_up2.end(), rbuf, rbuf + r);
+                }
+                ::close(cfd);
+                ::close(half_lfd);
+            });
+
+            auto hs = slow_land(Destination{"127.0.0.1", half_port, Transport::Tcp});
+            assert(hs != nullptr);
+            write_stream_all(*hs, exp_up2.data(), exp_up2.size());
+            hs->close_write();
+
+            std::vector<uint8_t> got_down2(exp_down2.size());
+            read_stream_exact(*hs, got_down2.data(), got_down2.size());
+            assert(std::string(got_down2.begin(), got_down2.end()) == exp_down2);
+            uint8_t eof2 = 0;
+            assert(hs->read(&eof2, 1) == 0);
+            client_done.store(true, std::memory_order_release);
+
+            half_origin.join();
+            assert(got_up2 == exp_up2);
+        }
+
+        // 10c. Native adopted UDP: >2 targets on one session/connection (exercising
+        //      2-way MRU eviction + FlatHashMap fallback), 0-byte datagram, and
+        //      32000-byte jumbo UDP reply (exercising 2-iovec `recvmsg` spill buffer).
+        uint16_t udp_ports[4] = {
+            udp_echo_port,
+            start_udp_echo(),
+            start_udp_echo(),
+            start_udp_echo(),
+        };
+        std::vector<std::shared_ptr<InboundStream>> udp_streams;
+        for (int i = 0; i < 4; ++i) {
+            auto us = slow_land(Destination{"127.0.0.1", udp_ports[i], Transport::Udp});
+            assert(us != nullptr);
+            udp_streams.push_back(std::move(us));
+        }
+        // Round-robin across all 4 UDP targets to churn the 2-way MRU cache.
+        for (int round = 0; round < 3; ++round) {
+            for (int i = 0; i < 4; ++i) {
+                std::vector<uint8_t> pkt(256 + size_t(i * 73), uint8_t(0x30 + round * 4 + i));
+                assert(udp_streams[i]->write(pkt.data(), pkt.size()) == pkt.size());
+                std::vector<uint8_t> rbuf(1024);
+                size_t rn = udp_streams[i]->read(rbuf.data(), rbuf.size());
+                assert(rn == pkt.size());
+                rbuf.resize(rn);
+                assert(rbuf == pkt);
+            }
+        }
+        // 0-byte UDP datagram + 8192-byte jumbo UDP datagram (exceeding 2048 B
+        // inline slab to exercise the 2-iovec `recvmsg` spill buffer within macOS
+        // `net.inet.udp.maxdgram = 9216`), plus oversize `EMSGSIZE` survival check:
+        {
+            uint8_t dummy = 0;
+            assert(udp_streams[0]->write(&dummy, 0) == 0);
+            assert(udp_streams[0]->read(&dummy, 1) == 0);
+
+            std::vector<uint8_t> jumbo(8192);
+            for (size_t i = 0; i < jumbo.size(); ++i) {
+                jumbo[i] = static_cast<uint8_t>((i * 53 + 17) & 0xFF);
+            }
+            assert(udp_streams[0]->write(jumbo.data(), jumbo.size()) == jumbo.size());
+            std::vector<uint8_t> jgot(65535);
+            size_t jn = udp_streams[0]->read(jgot.data(), jgot.size());
+            assert(jn == jumbo.size());
+            jgot.resize(jn);
+            assert(jgot == jumbo);
+
+            // Oversize datagram (> 9216 B on macOS) may be dropped with EMSGSIZE
+            // by the host kernel, and must NOT kill the UDP association:
+            std::vector<uint8_t> oversize(32000, 0xCC);
+            assert(udp_streams[0]->write(oversize.data(), oversize.size()) == oversize.size());
+            std::vector<uint8_t> probe(333, 0x7A);
+            assert(udp_streams[0]->write(probe.data(), probe.size()) == probe.size());
+            jgot.resize(65535);
+            for (;;) {
+                size_t pn = udp_streams[0]->read(jgot.data(), jgot.size());
+                if (pn == oversize.size()) {
+                    assert(std::memcmp(jgot.data(), oversize.data(), oversize.size()) == 0);
+                    continue;  // Linux (maxdgram >= 65507) echoes it!
+                }
+                assert(pn == probe.size());
+                assert(std::memcmp(jgot.data(), probe.data(), probe.size()) == 0);
+                break;
+            }
+        }
+        udp_streams.clear();
+
+        // 10d. Two-hop Hysteria 2 chain (`client -> Hy2Inbound #1 [Landing exit] ->
+        //      Hy2Inbound #2 [Native exit] -> echo`), testing non-adopted fallback
+        //      TCP (`QuicTcpBridge`) and UDP (`FallbackUdpReplyCmd`) end-to-end!
+        Stats hop1_stats;
+        Outbound hop1_outbound;
+        hop1_outbound.add_landing_endpoint(
+            {"hop2-hy2",
+             make_hy2_landing(Hy2LandingConfig{
+                 "127.0.0.1", hy2_port, "hy2-secret", "localhost", true, "", "", nullptr})});
+        hop1_outbound.add_landing_policy({"hop2-policy", {"hop2-hy2"}});
+        hop1_outbound.set_default_landing_policy("hop2-policy");
+        {
+            NodeRoute nr;
+            nr.default_choice = OutboundChoice::Landing;
+            hop1_outbound.set_node_route("hy2-hop1", std::move(nr));
+        }
+        uint16_t hop1_port = free_udp_port(AF_INET);
+        Hy2Inbound hop1_inbound("hy2-hop1", hop1_outbound, hop1_stats);
+        assert(hop1_inbound.add_user({"chain@example", "hop1-secret"}));
+        assert(hop1_inbound.listen("127.0.0.1", hop1_port, cert, key, true));
+
+        auto chain_client = make_hy2_landing(Hy2LandingConfig{
+            "127.0.0.1", hop1_port, "hop1-secret", "localhost", true, "", "", nullptr});
+        // Chained TCP (512 KiB):
+        {
+            auto cs = chain_client(Destination{"hy2-echo.test", echo_port, Transport::Tcp});
+            assert(cs != nullptr);
+            std::vector<uint8_t> cdata(512 * 1024 + 19, 0x6D);
+            std::thread cw([&]() {
+                write_stream_all(*cs, cdata.data(), cdata.size());
+                cs->close_write();
+            });
+            std::vector<uint8_t> cgot(cdata.size());
+            read_stream_exact(*cs, cgot.data(), cgot.size());
+            cw.join();
+            assert(cgot == cdata);
+        }
+        // Chained UDP (128 B + 4200 B fragmented):
+        {
+            auto cu = chain_client(Destination{"127.0.0.1", udp_echo_port, Transport::Udp});
+            assert(cu != nullptr);
+            for (size_t sz : {size_t(128), size_t(4200)}) {
+                std::vector<uint8_t> ud(sz, uint8_t(sz & 0xFF));
+                assert(cu->write(ud.data(), ud.size()) == ud.size());
+                std::vector<uint8_t> ugot(8192);
+                size_t un = cu->read(ugot.data(), ugot.size());
+                assert(un == ud.size());
+                ugot.resize(un);
+                assert(ugot == ud);
+            }
+        }
+
+        // 10e. Dynamic user revocation (`remove_user`) + zero file-descriptor leak check.
+        auto count_open_fds = []() -> int {
+            int cnt = 0;
+            for (int fd = 0; fd < 1024; ++fd) {
+                if (::fcntl(fd, F_GETFD) != -1) ++cnt;
+            }
+            return cnt;
+        };
+        const int fds_before = count_open_fds();
+        {
+            Stats scoped_stats;
+            Outbound scoped_outbound;
+            uint16_t scoped_port = free_udp_port(AF_INET);
+            Hy2Inbound scoped_in("hy2-fd-check", scoped_outbound, scoped_stats);
+            assert(scoped_in.add_user({"keep@example", "keep-pass"}));
+            assert(scoped_in.add_user({"temp@example", "temp-pass"}));
+            assert(scoped_in.listen("127.0.0.1", scoped_port, cert, key, true));
+
+            auto temp_land = make_hy2_landing(Hy2LandingConfig{
+                "127.0.0.1", scoped_port, "temp-pass", "localhost", true, "", "", nullptr});
+            {
+                auto ts = temp_land(Destination{"127.0.0.1", echo_port, Transport::Tcp});
+                assert(ts != nullptr);
+            }
+            // Revoke `temp@example`: subsequent stream attempt on the EXISTING
+            // authenticated session AND new sessions must fail cleanly!
+            assert(scoped_in.remove_user("temp@example"));
+            bool revoked_failed = false;
+            try {
+                (void)temp_land(Destination{"127.0.0.1", echo_port, Transport::Tcp});
+            } catch (const OpenError&) {
+                revoked_failed = true;
+            }
+            assert(revoked_failed);
+
+            auto keep_land = make_hy2_landing(Hy2LandingConfig{
+                "127.0.0.1", scoped_port, "keep-pass", "localhost", true, "", "", nullptr});
+            for (int k = 0; k < 16; ++k) {
+                auto ks = keep_land(Destination{"127.0.0.1", echo_port, Transport::Tcp});
+                assert(ks != nullptr);
+                const uint8_t b = uint8_t(k);
+                assert(ks->write(&b, 1) == 1);
+                uint8_t r = 0;
+                assert(ks->read(&r, 1) == 1 && r == b);
+            }
+            for (int k = 0; k < 8; ++k) {
+                auto ku = keep_land(Destination{"127.0.0.1", udp_echo_port, Transport::Udp});
+                assert(ku != nullptr);
+                const uint8_t b = uint8_t(0x80 + k);
+                assert(ku->write(&b, 1) == 1);
+                uint8_t r = 0;
+                assert(ku->read(&r, 1) == 1 && r == b);
+            }
+        }
+        // Allow detached echo accept handlers to close their accepted sockets.
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        const int fds_after = count_open_fds();
+        assert(fds_after == fds_before);
     }
 
     std::printf("hy2 inbound + landing end-to-end tests ok\n");
