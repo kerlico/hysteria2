@@ -847,8 +847,10 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
     bool resp_ok{false};
 
     bool remote_eof{false};
+    bool saw_quic_eof{false};
     bool reset_error{false};
     bool fin_after_tx{false};
+    bool owner_done{false};
     bool close_after_tx{false};
     bool engine_closed{false};
     bool rx_paused{false};
@@ -1049,12 +1051,28 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
         schedule_wantwrite_if_needed(mb);
     }
 
+    void request_owner_done() {
+        std::shared_ptr<EngineMailbox> mb;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!engine_closed && !adopted) {
+                fin_after_tx = true;
+                owner_done = true;
+                if (stream && !write_queued.exchange(true, std::memory_order_acq_rel)) {
+                    mb = mailbox.lock();
+                }
+            }
+        }
+        schedule_wantwrite_if_needed(mb);
+    }
+
     void request_close_after_tx() {
         std::shared_ptr<EngineMailbox> mb;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (!engine_closed && !adopted) {
                 fin_after_tx = true;
+                owner_done = true;
                 close_after_tx = true;
                 if (stream && !write_queued.exchange(true, std::memory_order_acq_rel)) {
                     mb = mailbox.lock();
@@ -1122,6 +1140,9 @@ void drain_quic_stream_to_bridge(lsquic_stream_t* s,
                     break;
                 }
             }
+            if (saw_eof) {
+                bridge->saw_quic_eof = true;
+            }
             if (!saw_eof && !saw_err &&
                 bridge->rx_pipe.size() >= kMaxStreamBacklog) {
                 bridge->rx_paused = true;
@@ -1138,7 +1159,12 @@ void drain_quic_stream_to_bridge(lsquic_stream_t* s,
         lsquic_stream_close(s);
     } else if (saw_eof) {
         lsquic_stream_wantread(s, 0);
-        if (!is_server_stream) {
+        bool shutdown_read_now = !is_server_stream;
+        if (is_server_stream) {
+            std::lock_guard<std::mutex> lock(bridge->mutex);
+            shutdown_read_now = (bridge->owner_done && !bridge->adopted);
+        }
+        if (shutdown_read_now) {
             lsquic_stream_shutdown(s, 0);
         }
         bridge->mark_remote_eof(false);
@@ -1154,6 +1180,7 @@ void flush_bridge_on_engine(lsquic_stream_t* s,
     bool wrote_any = false;
     bool wake_tx = false;
     bool should_fin = false;
+    bool should_shutdown_read = false;
     bool should_close = false;
     bool still_pending = false;
     {
@@ -1180,13 +1207,17 @@ void flush_bridge_on_engine(lsquic_stream_t* s,
         if (!still_pending && bridge->fin_after_tx && !fin_sent) {
             should_fin = true;
         }
-        if (!still_pending && bridge->close_after_tx && !bridge->adopted) {
-            should_close = true;
+        if (!still_pending && !bridge->adopted) {
+            if (bridge->close_after_tx) {
+                should_close = true;
+            } else if (bridge->owner_done && bridge->saw_quic_eof) {
+                should_shutdown_read = true;
+            }
         }
     }
     if (still_pending) {
         lsquic_stream_wantwrite(s, 1);
-    } else if (!should_fin && !should_close) {
+    } else if (!should_fin && !should_close && !should_shutdown_read) {
         lsquic_stream_wantwrite(s, 0);
     }
     if (wrote_any) {
@@ -1202,6 +1233,8 @@ void flush_bridge_on_engine(lsquic_stream_t* s,
     }
     if (should_close) {
         lsquic_stream_close(s);
+    } else if (should_shutdown_read) {
+        lsquic_stream_shutdown(s, 0);
     }
 }
 
@@ -1212,7 +1245,7 @@ public:
 
     ~Hy2InboundTcpStream() override {
         if (!adopted_.load(std::memory_order_acquire)) {
-            bridge_->request_close_after_tx();
+            bridge_->request_owner_done();
         }
     }
 

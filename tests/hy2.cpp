@@ -110,20 +110,22 @@ uint16_t free_udp_port(int family = AF_INET) {
 }
 
 uint16_t start_tcp_echo(bool close_after_first_read = false) {
-    uint16_t port = free_tcp_port(AF_INET);
-    std::thread([port, close_after_first_read]() {
-        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        int yes = 1;
-        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = htons(port);
-        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
-            ::listen(fd, 32) < 0) {
-            ::close(fd);
-            return;
-        }
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    int yes = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    sockaddr_in bound{};
+    socklen_t blen = sizeof(bound);
+    assert(::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
+    const uint16_t port = ntohs(bound.sin_port);
+    assert(::listen(fd, 64) == 0);
+
+    std::thread([fd, close_after_first_read]() {
         for (;;) {
             int client = ::accept(fd, nullptr, nullptr);
             if (client < 0) break;
@@ -145,22 +147,23 @@ uint16_t start_tcp_echo(bool close_after_first_read = false) {
         }
         ::close(fd);
     }).detach();
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
     return port;
 }
 
 uint16_t start_udp_echo() {
-    uint16_t port = free_udp_port(AF_INET);
-    std::thread([port]() {
-        int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = htons(port);
-        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-            ::close(fd);
-            return;
-        }
+    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    assert(fd >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    sockaddr_in bound{};
+    socklen_t blen = sizeof(bound);
+    assert(::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
+    const uint16_t port = ntohs(bound.sin_port);
+
+    std::thread([fd]() {
         uint8_t buffer[65535];
         for (;;) {
             sockaddr_in peer{};
@@ -172,7 +175,6 @@ uint16_t start_udp_echo() {
         }
         ::close(fd);
     }).detach();
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
     return port;
 }
 
@@ -1024,7 +1026,25 @@ int main() {
         // 10b. Slow-target TCP uplink backpressure (`uplink_ring` + `kEvWrite` +
         //      `quic_rx_paused`), half-close (`SHUT_WR`), and downlink flow-control
         //      budget pause/resume (`hy2_lsquic_stream_write_avail == 0`).
-        uint16_t slow_tcp_port = free_tcp_port(AF_INET);
+        int slow_lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(slow_lfd >= 0);
+        {
+            int yes = 1;
+            ::setsockopt(slow_lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+            int small_buf = 16384;
+            ::setsockopt(slow_lfd, SOL_SOCKET, SO_RCVBUF, &small_buf, sizeof(small_buf));
+            sockaddr_in sa{};
+            sa.sin_family = AF_INET;
+            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            sa.sin_port = 0;
+            assert(::bind(slow_lfd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0);
+            assert(::listen(slow_lfd, 4) == 0);
+        }
+        sockaddr_in slow_bound{};
+        socklen_t slow_blen = sizeof(slow_bound);
+        assert(::getsockname(slow_lfd, reinterpret_cast<sockaddr*>(&slow_bound), &slow_blen) == 0);
+        const uint16_t slow_tcp_port = ntohs(slow_bound.sin_port);
+
         constexpr size_t kSlowBytes = 1536 * 1024 + 91;
         std::vector<uint8_t> expected_up(kSlowBytes);
         std::vector<uint8_t> expected_down(kSlowBytes);
@@ -1033,17 +1053,8 @@ int main() {
             expected_down[i] = static_cast<uint8_t>((i * 41 + 19) & 0xFF);
         }
         std::vector<uint8_t> server_got_up;
-        std::thread slow_origin([&]() {
-            int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
-            int yes = 1;
-            ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-            sockaddr_in sa{};
-            sa.sin_family = AF_INET;
-            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            sa.sin_port = htons(slow_tcp_port);
-            assert(::bind(lfd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0);
-            assert(::listen(lfd, 4) == 0);
-            int cfd = ::accept(lfd, nullptr, nullptr);
+        std::thread slow_origin([slow_lfd, &expected_down, &server_got_up]() {
+            int cfd = ::accept(slow_lfd, nullptr, nullptr);
             assert(cfd >= 0);
             int small_buf = 16384;
             ::setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &small_buf, sizeof(small_buf));
@@ -1069,9 +1080,8 @@ int main() {
             }
             down_sender.join();
             ::close(cfd);
-            ::close(lfd);
+            ::close(slow_lfd);
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
         auto slow_land = make_hy2_landing(Hy2LandingConfig{
             "127.0.0.1", hy2_port, "hy2-secret", "localhost", true, "", "", nullptr});
@@ -1095,11 +1105,28 @@ int main() {
 
         // 10b2. Regression: target sends immediate short reply + `SHUT_WR`
         //       (`downlink_eof` -> `lsquic_stream_shutdown(s, 1)`) while client
-        //       finishes writing 384 KiB + QUIC FIN (`uplink_eof`) before target
+        //       finishes writing 700 KiB + QUIC FIN (`uplink_eof`) before target
         //       begins draining its small `SO_RCVBUF`. `on_close` must NOT fire
         //       until every buffered byte in `uplink_ring` has flushed to `cfd`.
         {
-            uint16_t half_port = free_tcp_port(AF_INET);
+            int half_lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+            assert(half_lfd >= 0);
+            int yes = 1;
+            ::setsockopt(half_lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+            int tiny_buf = 4096;
+            ::setsockopt(half_lfd, SOL_SOCKET, SO_RCVBUF, &tiny_buf, sizeof(tiny_buf));
+            sockaddr_in sa{};
+            sa.sin_family = AF_INET;
+            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            sa.sin_port = 0;
+            assert(::bind(half_lfd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0);
+            assert(::listen(half_lfd, 4) == 0);
+            sockaddr_in half_bound{};
+            socklen_t half_blen = sizeof(half_bound);
+            assert(::getsockname(half_lfd, reinterpret_cast<sockaddr*>(&half_bound),
+                                 &half_blen) == 0);
+            const uint16_t half_port = ntohs(half_bound.sin_port);
+
             constexpr size_t kUpBytes = 700 * 1024 + 53;
             std::vector<uint8_t> exp_up2(kUpBytes);
             for (size_t i = 0; i < kUpBytes; ++i) {
@@ -1109,19 +1136,8 @@ int main() {
             std::vector<uint8_t> got_up2;
             std::atomic<bool> client_done{false};
 
-            std::thread half_origin([&]() {
-                int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
-                int yes = 1;
-                ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-                int tiny_buf = 4096;
-                ::setsockopt(lfd, SOL_SOCKET, SO_RCVBUF, &tiny_buf, sizeof(tiny_buf));
-                sockaddr_in sa{};
-                sa.sin_family = AF_INET;
-                sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-                sa.sin_port = htons(half_port);
-                assert(::bind(lfd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0);
-                assert(::listen(lfd, 4) == 0);
-                int cfd = ::accept(lfd, nullptr, nullptr);
+            std::thread half_origin([half_lfd, tiny_buf, &exp_down2, &got_up2, &client_done]() {
+                int cfd = ::accept(half_lfd, nullptr, nullptr);
                 assert(cfd >= 0);
                 ::setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &tiny_buf, sizeof(tiny_buf));
 
@@ -1141,9 +1157,8 @@ int main() {
                     got_up2.insert(got_up2.end(), rbuf, rbuf + r);
                 }
                 ::close(cfd);
-                ::close(lfd);
+                ::close(half_lfd);
             });
-            std::this_thread::sleep_for(std::chrono::milliseconds(15));
 
             auto hs = slow_land(Destination{"127.0.0.1", half_port, Transport::Tcp});
             assert(hs != nullptr);
@@ -1213,9 +1228,13 @@ int main() {
             assert(udp_streams[0]->write(oversize.data(), oversize.size()) == oversize.size());
             std::vector<uint8_t> probe(333, 0x7A);
             assert(udp_streams[0]->write(probe.data(), probe.size()) == probe.size());
+            jgot.resize(65535);
             for (;;) {
                 size_t pn = udp_streams[0]->read(jgot.data(), jgot.size());
-                if (pn == oversize.size()) continue;  // Linux (maxdgram >= 65507) echoes it!
+                if (pn == oversize.size()) {
+                    assert(std::memcmp(jgot.data(), oversize.data(), oversize.size()) == 0);
+                    continue;  // Linux (maxdgram >= 65507) echoes it!
+                }
                 assert(pn == probe.size());
                 assert(std::memcmp(jgot.data(), probe.data(), probe.size()) == 0);
                 break;
