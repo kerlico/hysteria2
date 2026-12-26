@@ -14,6 +14,10 @@ void hy2_lsquic_stream_make_raw(lsquic_stream_t* stream);
 // Returns non-zero if `stream` is operating in raw QUIC byte-stream mode.
 int hy2_lsquic_stream_is_raw(const lsquic_stream_t* stream);
 
+// Returns the number of bytes `stream` can currently accept under both stream
+// and connection QUIC flow-control windows without buffering overflow.
+size_t hy2_lsquic_stream_write_avail(lsquic_stream_t* stream);
+
 // Installed in server-side `on_new_stream`: inspects the leading bytes of an
 // incoming client bidirectional stream at offset 0. Streams starting with
 // QUIC varint 0x401 ([0x44, 0x01]) switch into raw QUIC mode before any bytes

@@ -14,6 +14,7 @@
 ///     (`IPV6_V6ONLY=1`) capable.
 
 #include "kerlico/core/domain.hpp"
+#include "kerlico/core/fast_containers.hpp"
 #include "kerlico/dns/dns.hpp"
 #include "kerlico/outbound/outbound.hpp"
 
@@ -91,19 +92,22 @@ class ConnectionTable {
 public:
     uint64_t insert(Context* ctx) {
         const auto id = ++next_id_;
-        live_.emplace(id, ctx);
+        live_.insert_or_assign(id, ctx);
         return id;
     }
     void erase(uint64_t id) { live_.erase(id); }
     Context* find(uint64_t id) const {
-        auto it = live_.find(id);
-        return it == live_.end() ? nullptr : it->second;
+        auto* p = live_.find(id);
+        return p ? *p : nullptr;
     }
-    const auto& live() const { return live_; }
+    template<class Fn>
+    void for_each(Fn&& fn) const {
+        live_.for_each(std::forward<Fn>(fn));
+    }
 
 private:
     uint64_t next_id_{};
-    std::map<uint64_t, Context*> live_;
+    FlatHashMap<uint64_t, Context*> live_;
 };
 
 struct PendingOutDatagram {

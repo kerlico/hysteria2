@@ -20,30 +20,35 @@ The reference is apernet/hysteria `PROTOCOL.md`. `tests/hy2.cpp` checks the offi
 ```mermaid
 flowchart TB
     CLI["official Hysteria 2 client"]
-    subgraph IN["src/hy2.cpp · Hy2Inbound"]
+    subgraph IN["src/hy2.cpp + src/hy2_io.hpp · Hy2Inbound"]
+        POL["Hy2Poller (kqueue / epoll)<br/>QUIC UDP + wake pipe + adopted FDs"]
         AUTH["HTTP/3 POST /auth<br/>Hysteria-Auth / CC-RX / Padding"]
         TCP["TCP over QUIC streams<br/>TCPRequest 0x401 / TCPResponse"]
-        UDP["UDPMessage datagrams<br/>session / packet / fragment"]
-        SAL["Salamander BLAKE2b-256<br/>UDP obfuscation"]
+        UDP["UDPMessage datagrams<br/>2-way MRU + PreencodedUdpRoute"]
+        SAL["Salamander BLAKE2b-256<br/>pre-keyed UDP obfuscation"]
     end
-    LSQ["lsquic (MIT, third_party/lsquic)<br/>via cmake/BuildLsquic.cmake"]
-    RAW["lsquic_raw.c<br/>raw-datagram / stream hooks"]
+    LSQ["lsquic + Hy2PackoutPool (ea_pmi)<br/>third_party/lsquic"]
+    RAW["lsquic_raw.c<br/>raw-stream / write-avail hooks"]
     OUT["kerlico-outbound (SDK)"]
     LAND["make_hy2_landing"]
     RMT["remote Hysteria 2 server"]
-    CLI --> SAL --> LSQ
+    CLI --> SAL --> POL --> LSQ
     LSQ --> AUTH
     AUTH --> TCP & UDP
     LSQ <--> RAW
-    TCP -- "Handoff per stream" --> OUT
-    UDP -- "Handoff per session" --> OUT
+    TCP -- "Handoff + try_adopt_native_tcp_fd" --> OUT
+    UDP -- "Handoff + try_adopt_native_udp_fd" --> OUT
+    OUT -. "native target_fd" .-> POL
     OUT --> LAND --> RMT
 ```
 
+Every `Hy2Inbound` and `Hy2ClientSession` owns one `Hy2Poller` thread, its `lsquic` engine and an engine-private `Hy2PackoutPool`. Outbound dials run on a bounded `CompactWorkerPool` through `kerlico-outbound`; native target descriptors return to the engine poller so steady-state forwarding uses zero per-stream or per-session threads.
+
 | File | Role |
 |---|---|
-| `src/hy2.cpp/.hpp` | `Hy2Inbound` (auth, TCP streams, UDP datagrams, obfuscation, users) and `make_hy2_landing` |
-| `src/lsquic_raw.c/.h` | lsquic integration: RFC 9221 unreliable-datagram and raw-stream hooks |
+| `src/hy2.cpp/.hpp` | `Hy2Inbound` (auth, engine-adopted TCP/UDP reactor, landing fallback bridges, users) and `make_hy2_landing` |
+| `src/hy2_io.hpp` | `Hy2Poller` (`kqueue` / `epoll` / `epoll_pwait2`), `Hy2PackoutPool` (`ea_pmi`), pre-keyed `SalamanderCodec`, zero-alloc UDP frame/address views, `DatagramSlabPool`, `Hy2ByteRing`, ChaCha20 CSPRNG pool |
+| `src/lsquic_raw.c/.h` | lsquic integration: raw bidirectional stream detector and `hy2_lsquic_stream_write_avail` |
 | `src/module.cpp` | `kerlico::modules::hysteria2()`: JSON → inbound / landing |
 | `third_party/lsquic` | lsquic (MIT), built once per build tree against the SDK's BoringSSL |
 | `cmake/BuildLsquic.cmake` | the `kerlico-quic` imported target |
@@ -98,20 +103,21 @@ stateDiagram-v2
 
 ## 6. Data plane
 
-QUIC terminates in lsquic; TCP streams become `Handoff`s on the SDK data plane, and UDP sessions keep per-session identity for sticky outbound choice. Congestion control is selected per node / endpoint: BBRv3 (default), BBR, or Cubic, plus a loss-mode envelope (`regular` / `medium` / `high`). Fragmented UDP datagrams are reassembled in bounded buffers.
+QUIC terminates in `lsquic` on a single `Hy2Poller` event thread (`kqueue` on macOS/BSD, `epoll` with `epoll_pwait2` microsecond timeouts on Linux). Outgoing encrypted QUIC packet buffers come from an engine-private `Hy2PackoutPool` wired into `ea_pmi`, eliminating per-packet `malloc` and `free` in `stock_pmi`. Congestion control is selected per node or endpoint: BBRv3 (default), BBR or Cubic, with a loss-mode envelope (`regular` / `medium` / `high`). Stream and connection receive flow-control auto-tuning start at `512 KiB` and `2 MiB` and scale up to `es_max_sfcw = 8 MiB` and `es_max_cfcw = 20 MiB` on high-BDP WAN paths. User authentication reads an immutable `Hy2UserSnapshot`, and active connections live in a generation-tagged `FlatHashMap`.
 
 ```mermaid
 flowchart LR
-    W["Worker-owned UDP bytes"] -->|copy once| M["Engine mailbox"]
-    M --> Q["Up to 512 queued packets"]
-    Q -->|move front| A["One active packet and fragment cursor"]
-    A -->|budget too small| A
-    A -->|one complete fragment| B["lsquic DATAGRAM output buffer"]
+    QIN["QUIC UDP socket<br/>recvmmsg / recvfrom"] --> ENG["lsquic engine<br/>+ Hy2PackoutPool (ea_pmi)"]
+    ENG -->|"TCP uplink: 128 KiB slab"| TFD["Adopted TCP target_fd<br/>on Hy2Poller"]
+    TFD -->|"TCP downlink: <= 32 KiB<br/>within write_avail"| ENG
+    ENG -->|"UDP uplink: 2-way MRU<br/>inline nonblocking send()"| UFD["Adopted UDP target_fd<br/>on Hy2Poller"]
+    UFD -->|"UDP downlink: 2-iovec recvmsg<br/>into DatagramSlabPool"| ENG
+    ENG --> QOUT["QUIC UDP socket<br/>sendmmsg / sendto"]
 ```
 
-Inbound replies and landing requests share the same engine-thread writer. The first viable callback fixes the packet ID, fragment count and chunk size for the entire packet. Each call writes the header, address and one payload slice directly to the borrowed output buffer. The engine retains only the original packet and cursor between calls. A smaller budget requests another callback without advancing the cursor. If the peer rejects the required size, the writer skips the unsendable frame. Each frame fits within 1100 bytes including its header. Up to 255 fragments carry one payload of at most 65527 bytes. The engine assigns a monotonically increasing internal handle to each connection. A worker posts that handle with each UDP reply. Only the engine resolves it, and closing a connection retires the handle before releasing the context. This prevents a delayed callback from delivering a packet to a new connection at the same address. The 512-packet limit applies after mailbox delivery and excludes the active packet. Closing the connection releases both, even when the landing pool retains the session.
+When `Outbound::dial_native` dials a native TCP or UDP exit, `Hy2InboundTcpStream::try_adopt_native_tcp_fd` and `Hy2InboundUdpTargetStream::try_adopt_native_udp_fd` transfer ownership of `target_fd` (and any sniffed `initial_uplink` prefix) to the engine poller, so the dial worker returns immediately to `CompactWorkerPool`. On TCP uplink, `on_read` drains up to `128 KiB` into an engine-private `AlignedRawBuf` and writes directly with non-blocking `::send(target_fd)`; only an unwritten `EAGAIN` tail enters `ContiguousByteRing` (`uplink_ring`) and pauses `lsquic_stream_wantread(0)` above `256 KiB` until `kEvWrite` drains below `128 KiB`. On TCP downlink, `pump_adopted_tcp_downlink` queries `hy2_lsquic_stream_write_avail`, caps each per-stream poller turn at `32 KiB` so concurrent streams do not overflow a client's default `212 KiB` UDP receive buffer, and reads straight into `lsquic_stream_write`. Whenever `hy2_lsquic_stream_write_avail` reaches zero before `downlink_eof`, `update_tcp_poller_mask` removes `kEvRead` and arms `lsquic_stream_wantwrite(1)` so incoming `MAX_STREAM_DATA` frames resume downlink reads without an intermediate ring. Non-adopted exits (such as chained landings) use `QuicTcpBridge` with a coalesced `EngineMailbox` and parked-reader direct writes into the blocked caller's buffer.
 
-After parsing the TCP request or response, both engines read into a 64 KiB scratch buffer and append to the receive ring. Once the ring reaches 256 KiB the engine pauses read interest until the consumer drains it below 128 KiB. The consumer drains accepted bytes before observing EOF or a reset. The send ring exposes at most two spans to `lsquic_stream_writev`. Both rings release blocks larger than 64 KiB when emptied.
+On UDP uplink, `on_datagram` parses the wire header in place (`parse_hy2_udp_frame_span` and `split_hy2_address_sv`), probes a 2-way per-connection MRU cache before falling back to `FlatHashMap`, and issues an inline non-blocking `::send` on the adopted UDP socket (`EMSGSIZE` drops only the oversize datagram without retiring the association). On UDP downlink, each target pre-encodes its `[session_id, packet_id=0, frag=0/1, varint_len, addr]` prefix once in `PreencodedUdpRoute`. `pump_udp_target_downlink` reads with a 2-`iovec` `::recvmsg` placing normal replies (`<= 2048 B` with header) directly behind the reserved header offset in a pooled `DatagramSlab` and spilling larger payloads up to `65527 B` into an engine-shared `64 KiB` buffer without truncation. `sync_conn_datagram_want` sets `lsquic_conn_set_min_datagram_size` to the front slab's frame size (`<= 1100 B`) before `write_datagram` runs, so `lsquic` skips partially filled ACK packets that would otherwise split unfragmented `1000 B` datagrams into two fragments. Multi-fragment packets up to `255` fragments (`65527 B`) retain a cursor in `ActiveSlabFragmenter` across callbacks, and connection handles prevent delayed fallback replies from reaching a recycled address.
 
 ## 7. Configuration
 
@@ -140,23 +146,23 @@ Landing `settings`: `password` (required, alias `auth`), `serverName` (`sni`), `
 
 | Test | Covers |
 |---|---|
-| `hy2` | 1. official HTTP/3 auth wire check (233, headers, 404 masquerade, `Hysteria-UDP: false`); 2. inbound ↔ landing TCP relay (custom CA + SNI, hostname mismatch rejection, 2 MiB plus 137 bytes, paused reads with a short final frame and FIN, 0x01 TCPResponse on connect failure); 3. concurrent streams multiplexed on one landing; 4. UDP relay incl. 5000-byte multi-fragment datagrams, recycled connection addresses, zero and changing callback budgets, packet ID wrap, 63/64-byte address boundaries, an exact fit and 255 fragments; 5. Salamander obfuscation (match works, mismatch fails cleanly) |
+| `hy2` | 1. official HTTP/3 auth wire check (233, headers, 404 masquerade, `Hysteria-UDP: false`); 2. inbound ↔ landing TCP relay (custom CA + SNI, hostname mismatch rejection, 2 MiB plus 137 bytes, paused reads with a short final frame and FIN, `0x01` `TCPResponse` on connect failure); 3. concurrent streams multiplexed on one landing; 4. UDP relay incl. 5000-byte multi-fragment datagrams, recycled connection addresses, zero and changing callback budgets, packet ID wrap, 63/64-byte address boundaries, an exact fit and 255 fragments; 5. Salamander obfuscation (match works, mismatch fails cleanly); 6. outbound landing failover, multi-instance isolation and IPv6 (`::1`); 7. engine-adopted native TCP/UDP paths: `NodeRoute{.sniff = true}` prebuffered `initial_uplink` preservation and `Stats` accounting, slow-target `uplink_ring` + `kEvWrite` + zero-`write_avail` backpressure and half-close (`SHUT_WR`), 4-target UDP MRU churn, 0-byte and 8192-byte 2-`iovec` spill UDP datagrams, `EMSGSIZE` oversize resilience, 2-hop `Hy2Inbound -> make_hy2_landing -> Hy2Inbound` TCP/UDP fallback chain, live `remove_user` revocation and zero descriptor leaks |
 
 ## 10. Performance
 
-The UDP writer microbenchmark compares the direct writer with commit 5f31c1e. In each batch, queue 128 packets for 127.0.0.1:53 and drain with 1100-byte callback budgets and a null connection. Count ordinary C++ allocations only during the drain. Time the entire loop, including queue construction, with process user and system CPU time. The table shows medians from five alternating Release runs on macOS arm64 with Apple Clang 21. These numbers exclude network I/O, the mailbox and QUIC processing.
+Isolated server-process benchmarks compare baseline commit `65ce4af` (`v1.0.0`) with the engine-integrated native I/O data plane on macOS arm64 (Apple Clang 21, `-O3`, SDK `a465326`, BBRv3 `medium` loss mode). A dedicated forked child runs only `Hy2Inbound`, `Outbound` and `Stats`; the parent process drives `make_hy2_landing` and the loopback TCP/UDP origins so `getrusage`, `proc_pid_rusage` (`ri_phys_footprint`) and Mach `TASK_EVENTS_INFO` (`syscalls_unix`, `csw`) measure strictly the server under test. Each scenario ran in back-to-back `Base -> Cand -> Cand -> Base` order under `nice -n 15` for `3.0 s` after warmup (`4` concurrent streams/flows on local workloads; `1` stream through a `100 ms` RTT `UdpDelayRelay` after `1.5 s` warmup on `wan_tcp_up`).
 
-| Payload | Batches | Allocations before / after | CPU ns per packet before / after |
-|---|---:|---:|---:|
-| 1000 B | 3145 | 402564 / 0 | 102.47 / 61.92 |
-| 1200 B | 2621 | 670980 / 0 | 167.40 / 67.45 |
-| 5000 B | 629 | 402564 / 0 | 456.17 / 207.75 |
-| 65527 B | 48 | 374788 / 0 | 5363.44 / 2704.92 |
+| Workload | Rate (Mbit/s), before → after | Server CPU % (`User` + `Sys`), before → after | Cost (ns/B), before → after | Unix syscalls / 3 s, before → after | Context switches / 3 s, before → after | Physical footprint (KiB), before → after |
+|---|---|---|---|---:|---:|---:|
+| TCP uplink, 1000 Mbit/s, 32 KiB writes | 1000.08 → 1000.00 | 73.81% (`13.06` + `60.75`) → 52.47% (`8.35` + `44.12`) | 5.91 → 4.20 | 695,229 → 502,449 | 95,349 → 14,081 | 3,224 → 2,416 |
+| TCP downlink, 1000 Mbit/s, 32 KiB writes (median of 4) | 1000.00 → 999.99 | 38.09% (`6.37` + `31.80`) → 33.67% (`4.66` + `28.94`) | 3.05 → 2.69 | 383,975 → 318,520 | 37,877 → 19,528 | 2,960 → 2,648 |
+| TCP uplink, 1000 Mbit/s, 1 KiB writes | 1000.01 → 1000.00 | 62.73% (`12.78` + `49.96`) → 41.48% (`9.88` + `31.61`) | 5.02 → 3.32 | 903,149 → 699,127 | 192,660 → 55,663 | 2,320 → 2,256 |
+| UDP uplink, 500 Mbit/s, 1000 B datagrams | 500.01 → 499.99 | 52.79% (`12.40` + `40.39`) → 30.16% (`5.14` + `25.02`) | 8.45 → 4.83 | 740,591 → 493,895 | 149,921 → 39,462 | 2,472 → 1,904 |
+| UDP downlink, 500 Mbit/s, 1000 B datagrams | 500.00 → 500.00 | 55.25% (`11.44` + `43.81`) → 38.80% (`8.35` + `30.46`) | 8.84 → 6.21 | 818,845 → 710,054 | 197,047 → 87,085 | 2,176 → 2,072 |
+| Salamander TCP downlink, 1000 Mbit/s, 32 KiB | 999.97 → 1000.01 | 40.81% (`7.35` + `33.46`) → 34.39% (`5.95` + `28.44`) | 3.27 → 2.75 | 377,927 → 319,912 | 34,086 → 18,695 | 2,848 → 2,432 |
+| Salamander UDP uplink, 500 Mbit/s, 1000 B | 499.99 → 500.00 | 56.49% (`13.84` + `42.65`) → 31.61% (`6.40` + `25.21`) | 9.04 → 5.06 | 762,020 → 496,724 | 157,741 → 39,742 | 2,456 → 1,936 |
+| WAN high-BDP TCP uplink, 500 Mbit/s offered, 100 ms RTT | 21.00 → 336.93 | 4.13% (`1.09` + `3.03`) → 13.33% (`1.89` + `11.45`) | 15.70 → 3.17 | 14,170 → 122,251 | 2,761 → 4,985 | 2,144 → 2,728 |
 
-The end-to-end check used one IPv4 loopback process with both QUIC peers, SDK outbound and traffic drivers on macOS arm64 (Release, Apple Clang 21, BBRv3, no Salamander). CPU cost includes user and system time divided by received payload bytes. Each sample lasted 10 seconds. The TCP sender wrote 32 KiB at a time and the UDP sender paced bursts of eight 1000-byte packets.
+Raising `es_max_sfcw` from `512 KiB` to `8 MiB` and `es_max_cfcw` from `2 MiB` to `20 MiB` lets `lsquic` auto-tune receive windows on `100 ms` RTT links (`21.00 -> 336.93 Mbit/s` on a single stream) while idle and low-rate streams stay at `512 KiB` (`1,904–2,728 KiB` physical footprint across all eight workloads). Linux replaces the single-packet macOS `recvfrom`/`sendto` loop with 64-packet `recvmmsg`/`sendmmsg` batches and `epoll_pwait2`.
 
-At 1000 Mbit/s TCP uplink, replacing the receive scratch copy with `lsquic_stream_readf` and using non-zeroing rings increased mean CPU cost from 8.39 to 9.03 ns/B over five runs per version. At 500 Mbit/s the means were 8.83 and 12.66 ns/B over two runs each. Both versions used SDK `6b9a82a`. Both TCP changes were dropped. The slow-reader test still checks the last partial frame and EOF.
-
-At 1000 Mbit/s UDP uplink, three runs per version comparing `5f31c1e` and the direct writer in `a24453d` with the same SDK measured 18.83 and 15.81 ns/B respectively. Mean received rates were 962.42 and 992.56 Mbit/s. A separate single pair of runs reversed the throughput order (991.54 and 978.43 Mbit/s), so these measurements do not establish a throughput increase. The connection handle fix came after this comparison.
-
-See [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for the shared techniques and socket baselines.
+See [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for the shared techniques and anti-patterns.
