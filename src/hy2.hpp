@@ -58,6 +58,8 @@ public:
     void set_obfs_password(std::string obfs_password);
     void set_congestion(Hy2Congestion cc, Hy2LossMode loss_mode = Hy2LossMode::Medium);
 
+    // A failed bind or launch can be retried. An active listener rejects
+    // a second call without changing its socket or UDP policy.
     bool listen(const std::string& address, uint16_t port, const std::string& cert_pem,
                 const std::string& key_pem, bool allow_udp = true);
     bool add_user(const Hy2Account& account);

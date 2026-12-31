@@ -1040,6 +1040,42 @@ void check_datagram(size_t size, size_t address_size, size_t budget) {
     assert(write(1100) == -1 && pending.empty() && active.empty());
 }
 
+int count_open_fds() {
+    int count = 0;
+    for (int fd = 0; fd < 1024; ++fd) {
+        if (::fcntl(fd, F_GETFD) != -1) ++count;
+    }
+    return count;
+}
+
+void test_listener_retry(const std::string& cert, const std::string& key) {
+    Stats stats;
+    Outbound outbound;
+    const int blocker = ::socket(AF_INET, SOCK_DGRAM, 0);
+    assert(blocker >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(::bind(blocker, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t len = sizeof(addr);
+    assert(::getsockname(blocker, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const auto port = ntohs(addr.sin_port);
+
+    Hy2Inbound node("retry", outbound, stats);
+    assert(node.add_user({"local@example", "test-retry"}));
+    const auto baseline = count_open_fds();
+    for (int i = 0; i < 2; ++i) {
+        assert(!node.listen("127.0.0.1", port, cert, key, true));
+        assert(count_open_fds() == baseline);
+    }
+    ::close(blocker);
+    assert(node.listen("127.0.0.1", port, cert, key, true));
+    assert(!node.listen("127.0.0.1", 0, cert, key, false));
+    std::map<std::string, std::string> headers;
+    assert(probe_auth_headers(port, "test-retry", headers));
+    assert(headers["hysteria-udp"] == "true");
+}
+
 }  // namespace
 
 int main() {
@@ -1070,6 +1106,7 @@ int main() {
         key = read_text_file(KERLICO_SOURCE_DIR "/build/testdata/test-cert.key");
     }
     assert(!cert.empty() && !key.empty());
+    test_listener_retry(cert, key);
 
     uint16_t echo_port = start_tcp_echo(false);
     uint16_t oneshot_echo_port = start_tcp_echo(true);
@@ -1831,13 +1868,6 @@ int main() {
         }
 
         // 10e. Dynamic user revocation (`remove_user`) + zero file-descriptor leak check.
-        auto count_open_fds = []() -> int {
-            int cnt = 0;
-            for (int fd = 0; fd < 1024; ++fd) {
-                if (::fcntl(fd, F_GETFD) != -1) ++cnt;
-            }
-            return cnt;
-        };
         const int fds_before = count_open_fds();
         {
             Stats scoped_stats;
