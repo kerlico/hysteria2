@@ -11,6 +11,7 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -2207,17 +2208,25 @@ int main() {
 
             std::atomic<bool> stop_flood{false};
             std::thread flood_srv([flood_lfd, &stop_flood]() {
-                std::vector<uint8_t> chunk(64 * 1024, 0x5E);
+                const std::vector<uint8_t> chunk(64 * 1024, 0x5E);
+                std::vector<std::thread> senders;
                 while (!stop_flood.load(std::memory_order_acquire)) {
                     pollfd pfd{flood_lfd, POLLIN, 0};
                     if (::poll(&pfd, 1, 20) <= 0) continue;
                     int cfd = ::accept(flood_lfd, nullptr, nullptr);
                     if (cfd < 0) break;
-                    std::thread([cfd, chunk, &stop_flood]() {
+                    senders.emplace_back([cfd, &chunk, &stop_flood]() {
                         size_t rem = 1536 * 1024;  // 1.5 MiB per stream
                         while (rem > 0 && !stop_flood.load(std::memory_order_relaxed)) {
                             const size_t n = std::min(rem, chunk.size());
-                            const ssize_t w = ::send(cfd, chunk.data(), n, 0);
+                            const ssize_t w = ::send(cfd, chunk.data(), n, MSG_DONTWAIT);
+                            if (w < 0 && errno == EINTR) continue;
+                            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                                // An abandoned stream can leave its send buffer full at shutdown.
+                                pollfd writable{cfd, POLLOUT, 0};
+                                (void)::poll(&writable, 1, 20);
+                                continue;
+                            }
                             if (w <= 0) break;
                             rem -= static_cast<size_t>(w);
                         }
@@ -2230,9 +2239,11 @@ int main() {
                             }
                         }
                         ::close(cfd);
-                    }).detach();
+                    });
                 }
                 ::close(flood_lfd);
+                // Each sender borrows chunk and the enclosing test's stop flag.
+                for (auto& sender : senders) sender.join();
             });
 
             auto cfcw_land = make_hy2_landing(Hy2LandingConfig{
@@ -2242,15 +2253,14 @@ int main() {
                 assert(fs != nullptr);
                 uint8_t head[1024];
                 read_stream_exact(*fs, head, sizeof(head));
-                // Leave ~1.5 MiB unread in flight and alternate abort() vs destructor!
+                // Alternate abort and destruction with about 1.5 MiB still unread.
                 if ((i & 1) == 0) {
                     fs->abort();
                 }
                 fs.reset();
             }
 
-            // Stream #25 on the SAME pooled connection transfers 2 MiB cleanly,
-            // proving the 20 MiB connection flow-control window was fully reclaimed!
+            // The next stream needs 2 MiB of reclaimed connection credit.
             auto verify_s = cfcw_land(Destination{"127.0.0.1", echo_port, Transport::Tcp});
             assert(verify_s != nullptr);
             std::vector<uint8_t> two_mib(2 * 1024 * 1024, 0xA7);
@@ -2266,7 +2276,6 @@ int main() {
 
             stop_flood.store(true, std::memory_order_release);
             flood_srv.join();
-            std::this_thread::sleep_for(std::chrono::milliseconds(40));
         }
 
         // 11c-2. TCP and UDP `stream->abort()` immediately wakes blocked `read()`
