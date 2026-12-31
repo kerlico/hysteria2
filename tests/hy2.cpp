@@ -1,19 +1,3 @@
-// Hysteria 2 inbound + make_hy2_landing end-to-end tests:
-//   1. Official HTTP/3 POST https://hysteria/auth wire header check (:status 233,
-//      hysteria-udp, hysteria-cc-rx, hysteria-padding; 404 masquerade on wrong
-//      password; hysteria-udp: false when allow_udp=false).
-//   2. Hy2Inbound <-> make_hy2_landing TCP relay (custom ca_pem + SNI TLS
-//      verification, hostname mismatch rejection, domain host:port preservation,
-//      128 KB stream relay, and 0x01 TCPResponse error when target connect fails).
-//   3. Multiple concurrent TCP streams multiplexed over one make_hy2_landing.
-//   4. Hy2Inbound <-> make_hy2_landing UDP relay (unfragmented + multi-fragment
-//      large 5000-byte UDP datagrams exercising slicing and reassembly).
-//   5. Salamander BLAKE2b-256 UDP obfuscation (matching obfs_password succeeds
-//      for TCP + UDP; mismatched obfs_password fails cleanly).
-//   6. Outbound landing policy failover [wrong_auth_hy2, valid_hy2].
-//   7. Two simultaneous Hy2Inbound instances in one process (no global state).
-//   8. IPv6 (::1) Hy2Inbound <-> make_hy2_landing when ::1 is available.
-
 #include "hy2.hpp"
 #include "hy2_io.hpp"
 #include "lsquic_raw.h"
@@ -1126,9 +1110,26 @@ int main() {
         assert(probe_auth_headers(no_udp_port, "no-udp-pass", no_udp_hdrs));
         assert(no_udp_hdrs[":status"] == "233");
         assert(no_udp_hdrs["hysteria-udp"] == "false");
+
+        auto tcp_only = make_hy2_landing(Hy2LandingConfig{
+            "127.0.0.1", no_udp_port, "no-udp-pass", "localhost", true, "", "", nullptr});
+        auto sibling = tcp_only(Destination{"127.0.0.1", echo_port, Transport::Tcp});
+        assert(sibling);
+        bool rejected = false;
+        try {
+            (void)tcp_only(Destination{"127.0.0.1", udp_echo_port, Transport::Udp});
+        } catch (const OpenError&) {
+            rejected = true;
+        }
+        assert(rejected);
+        const uint8_t ping[] = {1, 2, 3};
+        uint8_t reply[sizeof(ping)]{};
+        write_stream_all(*sibling, ping, sizeof(ping));
+        read_stream_exact(*sibling, reply, sizeof(reply));
+        assert(std::memcmp(ping, reply, sizeof(ping)) == 0);
     }
 
-    // 2. Hy2Inbound <-> make_hy2_landing TCP (ca_pem TLS verify, domain preservation, 128 KB, error).
+    // 2. A verified landing retains the domain and relays a partial final frame.
     {
         // Strict TLS verification against custom ca_pem + SNI "localhost" (matching cert CN).
         auto verified_land = make_hy2_landing(Hy2LandingConfig{
@@ -2421,7 +2422,7 @@ int main() {
             // Wait briefly for GOAWAY frame delivery on the control stream.
             std::this_thread::sleep_for(std::chrono::milliseconds(60));
 
-            // Stream #2 must evict the GOAWAY session and reconnect on Connection #2!
+            // GOAWAY requires a new connection for subsequent streams.
             auto s2 = ga_land(Destination{"127.0.0.1", echo_port, Transport::Tcp});
             assert(s2 != nullptr);
             assert(ga_srv.auth_conns.load() == 2);
@@ -2434,7 +2435,7 @@ int main() {
             assert(std::string(g2.begin(), g2.end()) == m2);
             s2.reset();
 
-            // Meanwhile Stream #1 on retiring Connection #1 still drains cleanly!
+            // The original stream can still drain on the retiring connection.
             const std::string m1 = "stream-1-drains-after-goaway";
             write_stream_all(*s1, reinterpret_cast<const uint8_t*>(m1.data()), m1.size());
             s1->close_write();

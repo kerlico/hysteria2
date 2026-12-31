@@ -1,5 +1,5 @@
 # kerlico/hysteria2 — builds standalone (top level) or as a submodule of kerlico/kerlico.
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.22)
 project(kerlico-hysteria2 LANGUAGES C CXX)
 
 if(PROJECT_IS_TOP_LEVEL)
@@ -11,6 +11,10 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildLsquic.cmake)
 kerlico_build_lsquic()
 add_library(kerlico-hysteria2 STATIC
   src/hy2.cpp
+  src/hy2_bridge.cpp
+  src/hy2_engine.cpp
+  src/hy2_wire.cpp
+  src/landing.cpp
   src/lsquic_raw.c
   src/module.cpp)
 target_include_directories(kerlico-hysteria2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
