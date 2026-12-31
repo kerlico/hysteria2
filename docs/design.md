@@ -117,6 +117,8 @@ stateDiagram-v2
 
 A `404` ends the HTTP/3 request without authorizing the connection. Only an authenticated connection can hand off a target.
 
+`Hy2Inbound::listen()` prepares the TLS context, binds the UDP socket and creates the QUIC engine before starting the event thread. Failure closes the mailbox, poller and transport resources while preserving configured users for a retry. Calling it again on a running listener returns `false` without changing the port or UDP policy. Shutdown joins the event thread and dial workers before releasing the engine, socket and packet buffer pool.
+
 ## 6. Data plane
 
 A single `Hy2Poller` event thread drives each `lsquic` engine. macOS and BSD use `kqueue`. Linux uses `epoll` with microsecond timeouts via `epoll_pwait2`. The engine wires `Hy2PackoutPool` into `ea_pmi` for encrypted outgoing QUIC buffers, avoiding per-packet `malloc` and `free` in `stock_pmi`.
@@ -196,7 +198,7 @@ The `hy2` test executable covers the following cases.
 | UDP | UDP relay including 5000-byte multi-fragment datagrams, recycled connection addresses, zero and changing callback budgets, packet ID wrap, 63/64-byte address boundaries, an exact fit and 255 fragments |
 | Salamander | Salamander obfuscation (match works, mismatch fails cleanly) |
 | Pool and routing | outbound landing failover, `GOAWAY` / dead-session pool eviction, multi-instance isolation and IPv6 (`::1`) |
-| Engine and lifecycle | engine-adopted native TCP/UDP paths, `20 MiB` `cfcw` read-half reclamation, TCP/UDP `stream->abort()` wakeup, split-frame `[0x44]` varint and RFC 9114 GREASE handling, live `remove_user` revocation and zero descriptor leaks |
+| Engine and lifecycle | descriptor cleanup and same-port retry after bind failure, duplicate listener rejection, engine-adopted native TCP/UDP paths, `20 MiB` `cfcw` read-half reclamation, TCP/UDP `stream->abort()` wakeup, split-frame `[0x44]` varint and RFC 9114 GREASE handling, live `remove_user` revocation and zero descriptor leaks |
 
 ## 10. Performance
 

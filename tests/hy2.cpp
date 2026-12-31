@@ -11,6 +11,7 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -1040,6 +1041,42 @@ void check_datagram(size_t size, size_t address_size, size_t budget) {
     assert(write(1100) == -1 && pending.empty() && active.empty());
 }
 
+int count_open_fds() {
+    int count = 0;
+    for (int fd = 0; fd < 1024; ++fd) {
+        if (::fcntl(fd, F_GETFD) != -1) ++count;
+    }
+    return count;
+}
+
+void test_listener_retry(const std::string& cert, const std::string& key) {
+    Stats stats;
+    Outbound outbound;
+    const int blocker = ::socket(AF_INET, SOCK_DGRAM, 0);
+    assert(blocker >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(::bind(blocker, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t len = sizeof(addr);
+    assert(::getsockname(blocker, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const auto port = ntohs(addr.sin_port);
+
+    Hy2Inbound node("retry", outbound, stats);
+    assert(node.add_user({"local@example", "test-retry"}));
+    const auto baseline = count_open_fds();
+    for (int i = 0; i < 2; ++i) {
+        assert(!node.listen("127.0.0.1", port, cert, key, true));
+        assert(count_open_fds() == baseline);
+    }
+    ::close(blocker);
+    assert(node.listen("127.0.0.1", port, cert, key, true));
+    assert(!node.listen("127.0.0.1", 0, cert, key, false));
+    std::map<std::string, std::string> headers;
+    assert(probe_auth_headers(port, "test-retry", headers));
+    assert(headers["hysteria-udp"] == "true");
+}
+
 }  // namespace
 
 int main() {
@@ -1070,6 +1107,7 @@ int main() {
         key = read_text_file(KERLICO_SOURCE_DIR "/build/testdata/test-cert.key");
     }
     assert(!cert.empty() && !key.empty());
+    test_listener_retry(cert, key);
 
     uint16_t echo_port = start_tcp_echo(false);
     uint16_t oneshot_echo_port = start_tcp_echo(true);
@@ -1831,13 +1869,6 @@ int main() {
         }
 
         // 10e. Dynamic user revocation (`remove_user`) + zero file-descriptor leak check.
-        auto count_open_fds = []() -> int {
-            int cnt = 0;
-            for (int fd = 0; fd < 1024; ++fd) {
-                if (::fcntl(fd, F_GETFD) != -1) ++cnt;
-            }
-            return cnt;
-        };
         const int fds_before = count_open_fds();
         {
             Stats scoped_stats;
@@ -2177,17 +2208,25 @@ int main() {
 
             std::atomic<bool> stop_flood{false};
             std::thread flood_srv([flood_lfd, &stop_flood]() {
-                std::vector<uint8_t> chunk(64 * 1024, 0x5E);
+                const std::vector<uint8_t> chunk(64 * 1024, 0x5E);
+                std::vector<std::thread> senders;
                 while (!stop_flood.load(std::memory_order_acquire)) {
                     pollfd pfd{flood_lfd, POLLIN, 0};
                     if (::poll(&pfd, 1, 20) <= 0) continue;
                     int cfd = ::accept(flood_lfd, nullptr, nullptr);
                     if (cfd < 0) break;
-                    std::thread([cfd, chunk, &stop_flood]() {
+                    senders.emplace_back([cfd, &chunk, &stop_flood]() {
                         size_t rem = 1536 * 1024;  // 1.5 MiB per stream
                         while (rem > 0 && !stop_flood.load(std::memory_order_relaxed)) {
                             const size_t n = std::min(rem, chunk.size());
-                            const ssize_t w = ::send(cfd, chunk.data(), n, 0);
+                            const ssize_t w = ::send(cfd, chunk.data(), n, MSG_DONTWAIT);
+                            if (w < 0 && errno == EINTR) continue;
+                            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                                // An abandoned stream can leave its send buffer full at shutdown.
+                                pollfd writable{cfd, POLLOUT, 0};
+                                (void)::poll(&writable, 1, 20);
+                                continue;
+                            }
                             if (w <= 0) break;
                             rem -= static_cast<size_t>(w);
                         }
@@ -2200,9 +2239,11 @@ int main() {
                             }
                         }
                         ::close(cfd);
-                    }).detach();
+                    });
                 }
                 ::close(flood_lfd);
+                // Each sender borrows chunk and the enclosing test's stop flag.
+                for (auto& sender : senders) sender.join();
             });
 
             auto cfcw_land = make_hy2_landing(Hy2LandingConfig{
@@ -2212,15 +2253,14 @@ int main() {
                 assert(fs != nullptr);
                 uint8_t head[1024];
                 read_stream_exact(*fs, head, sizeof(head));
-                // Leave ~1.5 MiB unread in flight and alternate abort() vs destructor!
+                // Alternate abort and destruction with about 1.5 MiB still unread.
                 if ((i & 1) == 0) {
                     fs->abort();
                 }
                 fs.reset();
             }
 
-            // Stream #25 on the SAME pooled connection transfers 2 MiB cleanly,
-            // proving the 20 MiB connection flow-control window was fully reclaimed!
+            // The next stream needs 2 MiB of reclaimed connection credit.
             auto verify_s = cfcw_land(Destination{"127.0.0.1", echo_port, Transport::Tcp});
             assert(verify_s != nullptr);
             std::vector<uint8_t> two_mib(2 * 1024 * 1024, 0xA7);
@@ -2236,7 +2276,6 @@ int main() {
 
             stop_flood.store(true, std::memory_order_release);
             flood_srv.join();
-            std::this_thread::sleep_for(std::chrono::milliseconds(40));
         }
 
         // 11c-2. TCP and UDP `stream->abort()` immediately wakes blocked `read()`

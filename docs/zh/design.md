@@ -117,6 +117,8 @@ stateDiagram-v2
 
 `404` 结束本次 HTTP/3 请求，连接仍未获得授权。只有认证通过的连接才能移交目标。
 
+`Hy2Inbound::listen()` 在启动事件线程前准备 TLS 上下文、绑定 UDP 套接字并创建 QUIC 引擎。失败时会关闭邮箱、轮询器和已分配的传输资源，保留已配置的用户，允许原节点重试。监听器运行期间再次调用会返回 `false`，原端口和 UDP 设置保持不变。关闭时先等待事件线程和拨号任务退出，再释放引擎及其使用的套接字和缓冲池。
+
 ## 6. 数据面
 
 每个 `lsquic` 引擎由一个 `Hy2Poller` 事件线程驱动。macOS 和 BSD 使用 `kqueue`，Linux 使用 `epoll` 并通过 `epoll_pwait2` 设置微秒级超时。引擎通过 `ea_pmi` 接入 `Hy2PackoutPool`，为加密后的出站 QUIC 包提供缓冲区，避免 `stock_pmi` 逐包调用 `malloc` 和 `free`。
@@ -196,7 +198,7 @@ UDP 下行时，每个目标在 `PreencodedUdpRoute` 中预先编码一次 `[ses
 | UDP | 5000 字节多分片数据报、连接地址复用、回调预算为零或动态变化、包 ID 回绕、63/64 字节地址边界、刚好填满和 255 个分片 |
 | Salamander | 混淆密码匹配时成功，不匹配时正常报错 |
 | 连接池和路由 | 出站落地故障切换、从连接池移除收到 `GOAWAY` 或已失效的会话、多实例隔离和 IPv6（`::1`） |
-| 引擎和生命周期 | 引擎接管原生 TCP/UDP 路径、回收 `20 MiB` 的 `cfcw` 读侧额度、TCP/UDP 的 `stream->abort()` 唤醒、跨帧 `[0x44]` 变长整数和 RFC 9114 GREASE、运行时 `remove_user` 撤销用户及无描述符泄漏 |
+| 引擎和生命周期 | 绑定失败后回收描述符并在同一端口重试、拒绝重复监听、引擎接管原生 TCP/UDP 路径、回收 `20 MiB` 的 `cfcw` 读侧额度、TCP/UDP 的 `stream->abort()` 唤醒、跨帧 `[0x44]` 变长整数和 RFC 9114 GREASE、运行时 `remove_user` 撤销用户及无描述符泄漏 |
 
 ## 10. 性能
 

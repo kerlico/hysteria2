@@ -432,8 +432,6 @@ struct UdpTargetMapKeyHash {
 
 }  // namespace
 
-// =============================================================== Hy2Inbound ==
-
 struct Hy2Inbound::Impl {
     struct ServerConnCtx;
     struct ServerStreamCtx;
@@ -493,6 +491,19 @@ struct Hy2Inbound::Impl {
     Impl(std::string tag_, Outbound& outbound_, Stats& stats_)
         : dispatch_refs(std::make_shared<Hy2ServerDispatchRefs>(
               std::move(tag_), outbound_, stats_)) {}
+
+    bool prepare_tls(const std::string& cert_pem, const std::string& key_pem);
+    bool bind_socket(int family);
+    bool create_engine(int family);
+    void release_transport();
+
+    void discard_udp_adoptions() {
+        std::lock_guard<std::mutex> lock(adopt_udp_mu);
+        for (auto& pending : adopt_udp_queue) {
+            if (pending.fd >= 0) ::close(pending.fd);
+        }
+        adopt_udp_queue.clear();
+    }
 
     struct ServerUdpTarget {
         uint64_t target_id{0};
@@ -1937,15 +1948,8 @@ struct Hy2Inbound::Impl {
             }
         }
 
-        // Deterministic teardown on the engine thread.
         mailbox->shutdown();
-        {
-            std::lock_guard<std::mutex> lock(adopt_udp_mu);
-            for (auto& un : adopt_udp_queue) {
-                if (un.fd >= 0) ::close(un.fd);
-            }
-            adopt_udp_queue.clear();
-        }
+        discard_udp_adoptions();
         std::vector<lsquic_conn_t*> live_conns;
         conns.for_each([&](const uint64_t&, ServerConnCtx* cctx) {
             if (cctx && cctx->conn) live_conns.push_back(cctx->conn);
@@ -1978,32 +1982,32 @@ Hy2Inbound::~Hy2Inbound() {
     }
     impl_->mailbox->shutdown();
     impl_->dial_pool.shutdown();
-    {
-        std::lock_guard<std::mutex> lock(impl_->adopt_udp_mu);
-        for (auto& un : impl_->adopt_udp_queue) {
-            if (un.fd >= 0) ::close(un.fd);
-        }
-        impl_->adopt_udp_queue.clear();
+    impl_->discard_udp_adoptions();
+    impl_->release_transport();
+}
+
+// The event thread has either joined or never started. The engine may
+// still return packet buffers and access the socket during destruction.
+void Hy2Inbound::Impl::release_transport() {
+    poller.close();
+    if (engine) {
+        lsquic_engine_destroy(engine);
+        engine = nullptr;
     }
-    impl_->poller.close();
-    if (impl_->engine) {
-        lsquic_engine_destroy(impl_->engine);
-        impl_->engine = nullptr;
-    }
-    impl_->packout_pool.clear();
-    if (impl_->fd >= 0) {
-        ::close(impl_->fd);
-        impl_->fd = -1;
+    packout_pool.clear();
+    if (fd >= 0) {
+        ::close(fd);
+        fd = -1;
     }
     for (int i = 0; i < 2; ++i) {
-        if (impl_->wake_pipe[i] >= 0) {
-            ::close(impl_->wake_pipe[i]);
-            impl_->wake_pipe[i] = -1;
+        if (wake_pipe[i] >= 0) {
+            ::close(wake_pipe[i]);
+            wake_pipe[i] = -1;
         }
     }
-    if (impl_->ssl_ctx) {
-        SSL_CTX_free(impl_->ssl_ctx);
-        impl_->ssl_ctx = nullptr;
+    if (ssl_ctx) {
+        SSL_CTX_free(ssl_ctx);
+        ssl_ctx = nullptr;
     }
 }
 
@@ -2052,24 +2056,37 @@ bool Hy2Inbound::remove_user(const std::string& email) {
 bool Hy2Inbound::listen(const std::string& address, uint16_t port,
                         const std::string& cert_pem, const std::string& key_pem,
                         bool allow_udp) {
-    impl_->allow_udp = allow_udp;
-
+    if (impl_->event_thread.joinable()) return false;
     int family = 0;
-    if (!parse_sockaddr(address, port, impl_->bind_addr, impl_->bind_addr_len,
-                        family)) {
+    if (!parse_sockaddr(address, port, impl_->bind_addr, impl_->bind_addr_len, family)) {
         return false;
     }
+    impl_->allow_udp = allow_udp;
+    try {
+        if (impl_->prepare_tls(cert_pem, key_pem) && impl_->bind_socket(family) &&
+            impl_->create_engine(family)) {
+            impl_->event_thread = CompactThread([this] { impl_->event_loop(); });
+            return true;
+        }
+    } catch (...) {
+        // A failed launch leaves the engine and poller with the caller.
+    }
+    impl_->mailbox->shutdown();
+    impl_->release_transport();
+    return false;
+}
 
-    impl_->ssl_ctx = SSL_CTX_new(TLS_server_method());
-    if (!impl_->ssl_ctx) return false;
-    SSL_CTX_set_min_proto_version(impl_->ssl_ctx, TLS1_3_VERSION);
-    SSL_CTX_set_max_proto_version(impl_->ssl_ctx, TLS1_3_VERSION);
-    SSL_CTX_set_alpn_select_cb(impl_->ssl_ctx, select_alpn_h3, nullptr);
+bool Hy2Inbound::Impl::prepare_tls(const std::string& cert_pem, const std::string& key_pem) {
+    ssl_ctx = SSL_CTX_new(TLS_server_method());
+    if (!ssl_ctx) return false;
+    SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_3_VERSION);
+    SSL_CTX_set_max_proto_version(ssl_ctx, TLS1_3_VERSION);
+    SSL_CTX_set_alpn_select_cb(ssl_ctx, select_alpn_h3, nullptr);
 
     BIO* cert_bio = ::BIO_new_mem_buf(cert_pem.data(), int(cert_pem.size()));
     if (!cert_bio) return false;
     X509* leaf = PEM_read_bio_X509(cert_bio, nullptr, nullptr, nullptr);
-    if (!leaf || SSL_CTX_use_certificate(impl_->ssl_ctx, leaf) != 1) {
+    if (!leaf || SSL_CTX_use_certificate(ssl_ctx, leaf) != 1) {
         if (leaf) X509_free(leaf);
         ::BIO_free(cert_bio);
         return false;
@@ -2077,7 +2094,7 @@ bool Hy2Inbound::listen(const std::string& address, uint16_t port,
     X509_free(leaf);
     while (X509* chain_cert =
                PEM_read_bio_X509(cert_bio, nullptr, nullptr, nullptr)) {
-        SSL_CTX_add0_chain_cert(impl_->ssl_ctx, chain_cert);
+        SSL_CTX_add0_chain_cert(ssl_ctx, chain_cert);
     }
     ERR_clear_error();
     ::BIO_free(cert_bio);
@@ -2087,52 +2104,58 @@ bool Hy2Inbound::listen(const std::string& address, uint16_t port,
     EVP_PKEY* pkey =
         PEM_read_bio_PrivateKey(key_bio, nullptr, nullptr, nullptr);
     ::BIO_free(key_bio);
-    if (!pkey || SSL_CTX_use_PrivateKey(impl_->ssl_ctx, pkey) != 1) {
+    if (!pkey || SSL_CTX_use_PrivateKey(ssl_ctx, pkey) != 1) {
         if (pkey) EVP_PKEY_free(pkey);
         return false;
     }
     EVP_PKEY_free(pkey);
+    return true;
+}
 
-    if (!impl_->poller.open()) return false;
+bool Hy2Inbound::Impl::bind_socket(int family) {
+    if (!poller.open()) return false;
 
-    if (::pipe(impl_->wake_pipe) != 0) return false;
-    hy2_io::set_fd_cloexec(impl_->wake_pipe[0]);
-    hy2_io::set_fd_cloexec(impl_->wake_pipe[1]);
-    if (!hy2_io::set_fd_nonblocking(impl_->wake_pipe[0]) ||
-        !hy2_io::set_fd_nonblocking(impl_->wake_pipe[1])) {
+    if (::pipe(wake_pipe) != 0) return false;
+    hy2_io::set_fd_cloexec(wake_pipe[0]);
+    hy2_io::set_fd_cloexec(wake_pipe[1]);
+    if (!hy2_io::set_fd_nonblocking(wake_pipe[0]) ||
+        !hy2_io::set_fd_nonblocking(wake_pipe[1])) {
         return false;
     }
-    impl_->mailbox->attach_pipe(impl_->wake_pipe[1]);
+    mailbox->attach_pipe(wake_pipe[1]);
 
-    impl_->fd = ::socket(family, SOCK_DGRAM, 0);
-    if (impl_->fd < 0) return false;
-    hy2_io::set_fd_cloexec(impl_->fd);
+    fd = ::socket(family, SOCK_DGRAM, 0);
+    if (fd < 0) return false;
+    hy2_io::set_fd_cloexec(fd);
     int yes = 1;
-    ::setsockopt(impl_->fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
     if (family == AF_INET6) {
         int v6only = 1;
-        if (::setsockopt(impl_->fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only,
+        if (::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only,
                          sizeof(v6only)) < 0) {
             return false;
         }
     }
-    set_nosigpipe(impl_->fd);
-    if (!hy2_io::set_fd_nonblocking(impl_->fd)) return false;
-    set_udp_socket_buffers(impl_->fd);
+    set_nosigpipe(fd);
+    if (!hy2_io::set_fd_nonblocking(fd)) return false;
+    set_udp_socket_buffers(fd);
 
-    if (::bind(impl_->fd, reinterpret_cast<const sockaddr*>(&impl_->bind_addr),
-               impl_->bind_addr_len) < 0) {
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&bind_addr),
+               bind_addr_len) < 0) {
         return false;
     }
 
-    if (!impl_->poller.add(impl_->wake_pipe[0], kTokWakePipe, hy2_io::kEvRead) ||
-        !impl_->poller.add(impl_->fd, kTokQuicUdp, hy2_io::kEvRead)) {
+    if (!poller.add(wake_pipe[0], kTokWakePipe, hy2_io::kEvRead) ||
+        !poller.add(fd, kTokQuicUdp, hy2_io::kEvRead)) {
         return false;
     }
+    return true;
+}
 
+bool Hy2Inbound::Impl::create_engine(int family) {
     struct lsquic_engine_settings settings{};
-    init_engine_settings(settings, LSENG_HTTP_SERVER, family, impl_->salamander.enabled(),
-                         impl_->congestion, impl_->loss_mode);
+    init_engine_settings(settings, LSENG_HTTP_SERVER, family, salamander.enabled(),
+                         congestion, loss_mode);
 
     static const struct lsquic_stream_if kServerStreamIf = [] {
         struct lsquic_stream_if sif{};
@@ -2151,20 +2174,17 @@ bool Hy2Inbound::listen(const std::string& address, uint16_t port,
     struct lsquic_engine_api api{};
     api.ea_settings = &settings;
     api.ea_stream_if = &kServerStreamIf;
-    api.ea_stream_if_ctx = impl_.get();
+    api.ea_stream_if_ctx = this;
     api.ea_packets_out = Impl::send_packets;
-    api.ea_packets_out_ctx = impl_.get();
+    api.ea_packets_out_ctx = this;
     api.ea_pmi = hy2_io::Hy2PackoutPool::iface();
-    api.ea_pmi_ctx = &impl_->packout_pool;
+    api.ea_pmi_ctx = &packout_pool;
     api.ea_hsi_if = &kHy2HsetIf;
-    api.ea_hsi_ctx = impl_.get();
+    api.ea_hsi_ctx = this;
     api.ea_get_ssl_ctx = Impl::get_ssl_ctx;
 
-    impl_->engine = lsquic_engine_new(LSENG_HTTP_SERVER, &api);
-    if (!impl_->engine) return false;
-
-    impl_->event_thread = CompactThread([this]() { impl_->event_loop(); });
-    return true;
+    engine = lsquic_engine_new(LSENG_HTTP_SERVER, &api);
+    return engine != nullptr;
 }
 
 }  // namespace kerlico
