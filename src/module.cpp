@@ -1,5 +1,5 @@
 // Hysteria 2 module entry point: QUIC/HTTP3 inbound (`hy2` / `hysteria2`) and
-// landing. See docs/architecture.md.
+// landing. See docs/design.md.
 
 #include "kerlico/module/module.hpp"
 #include "hy2.hpp"

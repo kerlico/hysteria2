@@ -1,14 +1,7 @@
 #pragma once
 
-/// High-performance single-threaded QUIC engine I/O primitives for Hysteria 2:
-///   - `hy2_fast_random_bytes`: thread-private 16 KiB SIMD ChaCha20 CSPRNG pool
-///   - `Hy2PackoutPool`: zero-malloc `lsquic_packout_mem_if` (`ea_pmi`) slab pool
-///   - `SalamanderCodec` & `UdpIoScratch`: pre-keyed BLAKE2b-256 + 64-slot
-///     uninitialized `AlignedRawBuf` batched UDP send/receive (`recvmmsg`/`sendmmsg`)
-///   - `Hy2Poller`: microsecond-accurate `kqueue` (macOS/BSD) and `epoll` /
-///     `epoll_pwait2` (Linux) multiplexer with monotonic 64-bit token dispatch
-///   - Zero-allocation `Hy2UdpFrameSpanView` parser and `Hy2DatagramSlabPool`
-///     pre-headered datagram slabs
+// Per-engine I/O buffers and pollers stay on the owning engine thread.
+// Borrowed packet views expire when the receive batch is reused.
 
 #include "kerlico/core/fast_containers.hpp"
 
