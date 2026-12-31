@@ -67,9 +67,8 @@ constexpr unsigned kHy2MaxConnWindow = 20 * 1024 * 1024;
 
 constexpr int64_t kFragmentTtlMs = 5'000;
 constexpr auto kHandshakeTimeout = std::chrono::seconds(6);
-constexpr auto kUdpLandingIdleTimeout = std::chrono::seconds(5);
+constexpr unsigned kHy2QuicIdleTimeoutSec = 300;
 constexpr int64_t kUdpTargetIdleTimeoutMs = 300'000;
-constexpr auto kUdpTargetIdleTimeout = std::chrono::seconds(300);
 
 constexpr uint64_t kTokWakePipe = 1;
 constexpr uint64_t kTokQuicUdp = 2;
@@ -588,10 +587,13 @@ struct DecodedHttpHeaders {
     std::string hysteria_cc_rx;
 };
 
+constexpr size_t kInitHeaderDecodeCap = 16 * 1024;
+constexpr size_t kMaxHeaderDecodeCap = LSXPACK_MAX_STRLEN;
+
 struct HeaderSet {
     struct lsxpack_header xhdr{};
-    AlignedRawBuf decode_buf{16 * 1024};
-    size_t decode_cap{16 * 1024};
+    AlignedRawBuf decode_buf{kInitHeaderDecodeCap};
+    size_t decode_cap{kInitHeaderDecodeCap};
     size_t decode_off{0};
     DecodedHttpHeaders headers;
 };
@@ -603,27 +605,67 @@ void* hsi_create(void* /*hsi_ctx*/, lsquic_stream_t* /*stream*/, int /*push*/) {
 struct lsxpack_header* hsi_prepare(void* set_p, struct lsxpack_header* hdr,
                                    size_t space) {
     auto* set = static_cast<HeaderSet*>(set_p);
-    if (hdr) {
-        const size_t used = lsxpack_header_get_dec_size(&set->xhdr);
-        if (set->decode_off + used > set->decode_cap) return nullptr;
-        set->decode_off += used;
+    if (!set || space > kMaxHeaderDecodeCap) return nullptr;
+
+    if (hdr != nullptr) {
+        if (hdr != &set->xhdr) return nullptr;
+        if (set->decode_off > kMaxHeaderDecodeCap ||
+            set->xhdr.name_offset < 0 ||
+            static_cast<size_t>(set->xhdr.name_offset) != set->decode_off ||
+            space > kMaxHeaderDecodeCap - set->decode_off) {
+            return nullptr;
+        }
+        if (set->decode_off + space > set->decode_cap) {
+            if (set->decode_cap >= kMaxHeaderDecodeCap) return nullptr;
+            const size_t next_cap = std::min<size_t>(
+                kMaxHeaderDecodeCap,
+                std::max(set->decode_cap * 2, set->decode_off + space));
+            const size_t preserve = std::min<size_t>(
+                set->decode_cap,
+                set->decode_off + static_cast<size_t>(set->xhdr.val_len));
+            set->decode_buf.ensure_capacity(next_cap, preserve);
+            set->decode_cap =
+                std::min<size_t>(set->decode_buf.capacity(), kMaxHeaderDecodeCap);
+            if (set->decode_off + space > set->decode_cap) return nullptr;
+        }
+        const size_t avail = set->decode_cap - set->decode_off;
+        if (avail > LSXPACK_MAX_STRLEN) return nullptr;
+        set->xhdr.buf = reinterpret_cast<char*>(set->decode_buf.data());
+        set->xhdr.val_len = static_cast<lsxpack_strlen_t>(avail);
+        return &set->xhdr;
     }
-    const size_t need = std::max<size_t>(space, 256);
+
+    if (set->decode_off > kMaxHeaderDecodeCap ||
+        space > kMaxHeaderDecodeCap - set->decode_off) {
+        return nullptr;
+    }
+    const size_t need = std::min<size_t>(
+        kMaxHeaderDecodeCap - set->decode_off, std::max<size_t>(space, 256));
     if (set->decode_off + need > set->decode_cap) {
-        if (set->decode_cap >= 64 * 1024) return nullptr;
-        const size_t next_cap = std::max(set->decode_cap * 2, set->decode_off + need);
+        if (set->decode_cap >= kMaxHeaderDecodeCap) return nullptr;
+        const size_t next_cap = std::min<size_t>(
+            kMaxHeaderDecodeCap,
+            std::max(set->decode_cap * 2, set->decode_off + need));
         set->decode_buf.ensure_capacity(next_cap, set->decode_off);
-        set->decode_cap = set->decode_buf.capacity();
+        set->decode_cap =
+            std::min<size_t>(set->decode_buf.capacity(), kMaxHeaderDecodeCap);
+        if (set->decode_off + space > set->decode_cap) return nullptr;
     }
+    const size_t avail = set->decode_cap - set->decode_off;
+    if (avail > LSXPACK_MAX_STRLEN) return nullptr;
+    set->xhdr = lsxpack_header{};
     lsxpack_header_prepare_decode(
         &set->xhdr, reinterpret_cast<char*>(set->decode_buf.data()),
-        set->decode_off, set->decode_cap - set->decode_off);
+        set->decode_off, avail);
     return &set->xhdr;
 }
 
 int hsi_process_header(void* set_p, struct lsxpack_header* hdr) {
     auto* set = static_cast<HeaderSet*>(set_p);
     if (!hdr) return 0;
+    const size_t used = lsxpack_header_get_dec_size(hdr);
+    if (used > set->decode_cap - set->decode_off) return 1;
+    set->decode_off += used;
     const std::string_view name(lsxpack_header_get_name(hdr), hdr->name_len);
     const std::string_view val(lsxpack_header_get_value(hdr), hdr->val_len);
     if (ascii_ieq(name, ":path")) {
@@ -697,6 +739,8 @@ struct QuicTcpBridge;
 enum class BridgeSignal : uint8_t {
     WantWrite = 1,
     WantRead = 2,
+    OwnerClose = 3,
+    Abort = 4,
 };
 
 struct BridgeSignalCmd {
@@ -845,10 +889,13 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
 
     bool resp_ready{false};
     bool resp_ok{false};
+    bool resp_received{false};
 
     bool remote_eof{false};
     bool saw_quic_eof{false};
     bool reset_error{false};
+    bool write_reset{false};
+    bool aborted{false};
     bool fin_after_tx{false};
     bool owner_done{false};
     bool close_after_tx{false};
@@ -868,7 +915,8 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
     }
 
     std::shared_ptr<EngineMailbox> maybe_resume_wantread_locked() {
-        if (rx_paused && !remote_eof && !engine_closed && !adopted && stream &&
+        if (rx_paused && !remote_eof && !owner_done && !aborted && !engine_closed &&
+            !adopted && stream &&
             rx_pipe.size() < kMaxStreamBacklog / 2 &&
             !read_resume_queued.exchange(true, std::memory_order_acq_rel)) {
             return mailbox.lock();
@@ -882,6 +930,45 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
     }
 
     void apply_signal_on_engine(BridgeSignal sig) {
+        if (sig == BridgeSignal::Abort) {
+            lsquic_stream_t* st = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                write_queued.store(false, std::memory_order_release);
+                read_resume_queued.store(false, std::memory_order_release);
+                if (!adopted && !engine_closed) {
+                    st = stream;
+                }
+            }
+            if (st) hy2_lsquic_stream_reset_and_close(st);
+            return;
+        }
+        if (sig == BridgeSignal::OwnerClose) {
+            lsquic_stream_t* st = nullptr;
+            bool tx_empty = false;
+            bool do_abort = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (!adopted && !engine_closed && stream) {
+                    st = stream;
+                    tx_empty = tx_buf.empty();
+                    do_abort = aborted;
+                }
+            }
+            if (!st) return;
+            if (do_abort) {
+                hy2_lsquic_stream_reset_and_close(st);
+                return;
+            }
+            (void)lsquic_stream_shutdown(st, 0);
+            if (tx_empty) {
+                (void)lsquic_stream_flush(st);
+                (void)lsquic_stream_shutdown(st, 2);
+            } else {
+                (void)lsquic_stream_wantwrite(st, 1);
+            }
+            return;
+        }
         if (sig == BridgeSignal::WantWrite) {
             lsquic_stream_t* st = nullptr;
             {
@@ -897,8 +984,8 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 read_resume_queued.store(false, std::memory_order_release);
-                if (stream && !adopted && !remote_eof && !engine_closed &&
-                    rx_pipe.size() < kMaxStreamBacklog) {
+                if (stream && !adopted && !remote_eof && !owner_done && !aborted &&
+                    !engine_closed && rx_pipe.size() < kMaxStreamBacklog) {
                     rx_paused = false;
                     st = stream;
                 }
@@ -919,6 +1006,15 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
             }
         }
         rx_cv.notify_all();
+        tx_cv.notify_all();
+    }
+
+    void mark_write_reset() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            write_reset = true;
+            tx_buf.clear();
+        }
         tx_cv.notify_all();
     }
 
@@ -1014,7 +1110,7 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
         {
             std::unique_lock<std::mutex> lock(mutex);
             if (tx_buf.size() >= kMaxStreamBacklog && !engine_closed &&
-                !reset_error && !fin_after_tx) {
+                !reset_error && !write_reset && !fin_after_tx) {
                 ++tx_waiters;
                 struct WaiterGuard {
                     uint32_t* cnt;
@@ -1022,10 +1118,10 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
                 } wg{&tx_waiters};
                 tx_cv.wait(lock, [&] {
                     return tx_buf.size() < kMaxStreamBacklog || engine_closed ||
-                           reset_error || fin_after_tx;
+                           reset_error || write_reset || fin_after_tx;
                 });
             }
-            if (engine_closed || reset_error || fin_after_tx) {
+            if (engine_closed || reset_error || write_reset || fin_after_tx) {
                 throw OpenError(OpenError::Kind::Transport);
             }
             tx_buf.push_back(data, length);
@@ -1051,35 +1147,55 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
         schedule_wantwrite_if_needed(mb);
     }
 
-    void request_owner_done() {
+    void request_owner_close() {
         std::shared_ptr<EngineMailbox> mb;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (!engine_closed && !adopted) {
-                fin_after_tx = true;
-                owner_done = true;
-                if (stream && !write_queued.exchange(true, std::memory_order_acq_rel)) {
-                    mb = mailbox.lock();
-                }
+            if (engine_closed || adopted || aborted) return;
+            fin_after_tx = true;
+            owner_done = true;
+            close_after_tx = true;
+            rx_paused = false;
+            rx_pipe.clear();
+            if (stream) {
+                mb = mailbox.lock();
             }
         }
-        schedule_wantwrite_if_needed(mb);
+        rx_cv.notify_all();
+        tx_cv.notify_all();
+        if (mb) {
+            mb->post_bridge_signal(weak_from_this(), BridgeSignal::OwnerClose);
+        }
     }
 
-    void request_close_after_tx() {
+    void request_abort() {
         std::shared_ptr<EngineMailbox> mb;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (!engine_closed && !adopted) {
-                fin_after_tx = true;
-                owner_done = true;
-                close_after_tx = true;
-                if (stream && !write_queued.exchange(true, std::memory_order_acq_rel)) {
-                    mb = mailbox.lock();
-                }
+            aborted = true;
+            reset_error = true;
+            remote_eof = true;
+            fin_after_tx = true;
+            owner_done = true;
+            close_after_tx = true;
+            rx_paused = false;
+            parked_dst = nullptr;
+            parked_cap = 0;
+            rx_pipe.clear();
+            tx_buf.clear();
+            if (!resp_ready) {
+                resp_ready = true;
+                resp_ok = false;
+            }
+            if (!engine_closed && !adopted && stream) {
+                mb = mailbox.lock();
             }
         }
-        schedule_wantwrite_if_needed(mb);
+        rx_cv.notify_all();
+        tx_cv.notify_all();
+        if (mb) {
+            mb->post_bridge_signal(weak_from_this(), BridgeSignal::Abort);
+        }
     }
 };
 
@@ -1093,11 +1209,14 @@ void drain_quic_stream_to_bridge(lsquic_stream_t* s,
     bool pause_read = false;
     bool notify_one = false;
     bool is_server_stream = false;
+    bool shut_read_abandoned = false;
 
     {
         std::lock_guard<std::mutex> lock(bridge->mutex);
         is_server_stream = (bridge->server_sctx != nullptr);
-        if (bridge->rx_pipe.size() >= kMaxStreamBacklog) {
+        if (!bridge->adopted && (bridge->owner_done || bridge->aborted)) {
+            shut_read_abandoned = true;
+        } else if (bridge->rx_pipe.size() >= kMaxStreamBacklog) {
             bridge->rx_paused = true;
             pause_read = true;
         } else {
@@ -1151,12 +1270,16 @@ void drain_quic_stream_to_bridge(lsquic_stream_t* s,
         }
     }
 
+    if (shut_read_abandoned) {
+        (void)lsquic_stream_shutdown(s, 0);
+        return;
+    }
     if (notify_one) {
         bridge->rx_cv.notify_one();
     }
     if (saw_err) {
         bridge->mark_remote_eof(true);
-        lsquic_stream_close(s);
+        hy2_lsquic_stream_reset_and_close(s);
     } else if (saw_eof) {
         lsquic_stream_wantread(s, 0);
         bool shutdown_read_now = !is_server_stream;
@@ -1179,6 +1302,7 @@ void flush_bridge_on_engine(lsquic_stream_t* s,
     if (!s || !bridge) return;
     bool wrote_any = false;
     bool wake_tx = false;
+    bool should_abort = false;
     bool should_fin = false;
     bool should_shutdown_read = false;
     bool should_close = false;
@@ -1186,34 +1310,44 @@ void flush_bridge_on_engine(lsquic_stream_t* s,
     {
         std::lock_guard<std::mutex> lock(bridge->mutex);
         bridge->write_queued.store(false, std::memory_order_release);
-        while (!bridge->tx_buf.empty()) {
-            struct iovec iov[2];
-            const int iovcnt = bridge->tx_buf.readable_iov(iov);
-            const size_t avail = bridge->tx_buf.size();
-            const ssize_t nw = lsquic_stream_writev(s, iov, iovcnt);
-            if (nw > 0) {
-                bridge->tx_buf.consume(static_cast<size_t>(nw));
-                wrote_any = true;
-                if (static_cast<size_t>(nw) < avail) break;
-            } else {
-                break;
+        if (!bridge->adopted && bridge->aborted) {
+            bridge->tx_buf.clear();
+            should_abort = true;
+        } else {
+            while (!bridge->tx_buf.empty()) {
+                struct iovec iov[2];
+                const int iovcnt = bridge->tx_buf.readable_iov(iov);
+                const size_t avail = bridge->tx_buf.size();
+                const ssize_t nw = lsquic_stream_writev(s, iov, iovcnt);
+                if (nw > 0) {
+                    bridge->tx_buf.consume(static_cast<size_t>(nw));
+                    wrote_any = true;
+                    if (static_cast<size_t>(nw) < avail) break;
+                } else {
+                    break;
+                }
+            }
+            if (wrote_any && bridge->tx_waiters > 0 &&
+                bridge->tx_buf.size() < kMaxStreamBacklog) {
+                wake_tx = true;
+            }
+            still_pending = !bridge->tx_buf.empty();
+            if (!still_pending && bridge->fin_after_tx && !fin_sent) {
+                should_fin = true;
+            }
+            if (!still_pending && !bridge->adopted) {
+                if (bridge->close_after_tx || bridge->owner_done) {
+                    should_close = true;
+                } else if (bridge->saw_quic_eof) {
+                    should_shutdown_read = true;
+                }
             }
         }
-        if (wrote_any && bridge->tx_waiters > 0 &&
-            bridge->tx_buf.size() < kMaxStreamBacklog) {
-            wake_tx = true;
-        }
-        still_pending = !bridge->tx_buf.empty();
-        if (!still_pending && bridge->fin_after_tx && !fin_sent) {
-            should_fin = true;
-        }
-        if (!still_pending && !bridge->adopted) {
-            if (bridge->close_after_tx) {
-                should_close = true;
-            } else if (bridge->owner_done && bridge->saw_quic_eof) {
-                should_shutdown_read = true;
-            }
-        }
+    }
+    if (should_abort) {
+        if (wake_tx) bridge->tx_cv.notify_all();
+        hy2_lsquic_stream_reset_and_close(s);
+        return;
     }
     if (still_pending) {
         lsquic_stream_wantwrite(s, 1);
@@ -1232,7 +1366,7 @@ void flush_bridge_on_engine(lsquic_stream_t* s,
         lsquic_stream_shutdown(s, 1);
     }
     if (should_close) {
-        lsquic_stream_close(s);
+        (void)lsquic_stream_shutdown(s, 2);
     } else if (should_shutdown_read) {
         lsquic_stream_shutdown(s, 0);
     }
@@ -1245,7 +1379,7 @@ public:
 
     ~Hy2InboundTcpStream() override {
         if (!adopted_.load(std::memory_order_acquire)) {
-            bridge_->request_owner_done();
+            bridge_->request_owner_close();
         }
     }
 
@@ -1269,7 +1403,7 @@ public:
 
     void abort() override {
         if (!adopted_.load(std::memory_order_acquire)) {
-            bridge_->request_close_after_tx();
+            bridge_->request_abort();
         }
     }
 
@@ -1383,12 +1517,21 @@ public:
     // Fallback blocking read (used only when Outbound routes to a `Landing`).
     size_t read(uint8_t* buffer, size_t capacity) override {
         std::unique_lock<std::mutex> lock(mutex_);
-        if (pending_.empty() && !closed_ && !adopted_) {
+        while (pending_.empty() && !closed_ && !adopted_) {
+            const int64_t now_ms = hy2_io::steady_now_ms();
+            const int64_t last_ms = last_active_ms_.load(std::memory_order_relaxed);
+            const int64_t elapsed_ms = std::max<int64_t>(0, now_ms - last_ms);
+            if (elapsed_ms >= kUdpTargetIdleTimeoutMs) {
+                closed_ = true;
+                return 0;
+            }
+            const auto rem =
+                std::chrono::milliseconds(kUdpTargetIdleTimeoutMs - elapsed_ms);
             parked_dst_ = buffer;
             parked_cap_ = capacity;
             parked_got_ = 0;
             parked_filled_ = false;
-            const bool ok = cv_.wait_for(lock, kUdpTargetIdleTimeout, [&] {
+            (void)cv_.wait_for(lock, rem, [&] {
                 return parked_filled_ || !pending_.empty() || closed_ || adopted_;
             });
             parked_dst_ = nullptr;
@@ -1404,9 +1547,13 @@ public:
                 parked_got_ = 0;
                 return n;
             }
-            if (!ok) return 0;
         }
-        if (pending_.empty() || adopted_) return 0;
+        if (pending_.empty() || adopted_) {
+            if (aborted_ && !adopted_) {
+                throw OpenError(OpenError::Kind::Transport);
+            }
+            return 0;
+        }
         auto& front = pending_.front();
         if (front.len > capacity) {
             throw OpenError(OpenError::Kind::Transport);
@@ -1420,9 +1567,18 @@ public:
 
     // Fallback blocking write (used only when Outbound routes to a `Landing`).
     size_t write(const uint8_t* data, size_t length) override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (aborted_ || closed_) {
+                throw OpenError(OpenError::Kind::Transport);
+            }
+        }
         if (length > kMaxUdpPayload) return length;
         auto mb = mailbox_.lock();
-        if (!mb) return length;
+        if (!mb || !mb->is_open()) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+        last_active_ms_.store(hy2_io::steady_now_ms(), std::memory_order_relaxed);
         FallbackUdpReplyCmd cmd;
         cmd.conn_id = conn_id_;
         cmd.route = route_;
@@ -1433,6 +1589,18 @@ public:
         }
         mb->post_fallback_udp_reply(std::move(cmd));
         return length;
+    }
+
+    void abort() override {
+        if (is_adopted()) return;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            aborted_ = true;
+            closed_ = true;
+            pending_.clear();
+            queued_bytes_ = 0;
+        }
+        cv_.notify_all();
     }
 
     // Zero-thread native connected UDP socket takeover!
@@ -1474,10 +1642,11 @@ public:
         return true;
     }
 
-    void push_from_engine(const uint8_t* data, size_t len) {
+    bool push_from_engine(const uint8_t* data, size_t len) {
+        last_active_ms_.store(hy2_io::steady_now_ms(), std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_) return;
+            if (closed_) return adopted_;
             if (parked_dst_ != nullptr && pending_.empty() && !adopted_) {
                 if (len > parked_cap_) {
                     parked_overflow_ = true;
@@ -1491,14 +1660,15 @@ public:
             } else {
                 if (pending_.size() >= kMaxTargetQueuedUdpPkts ||
                     queued_bytes_ + len > kMaxTargetQueuedUdpBytes) {
-                    return;
+                    return true;
                 }
                 pending_.emplace_back(data, len);
                 queued_bytes_ += len;
-                if (adopted_) return;
+                if (adopted_) return true;
             }
         }
         cv_.notify_one();
+        return true;
     }
 
     void drain_staged_into(std::deque<StagedUdpDatagram>& out, size_t& out_bytes) {
@@ -1541,8 +1711,10 @@ private:
     bool parked_filled_{false};
     bool parked_overflow_{false};
     bool closed_{false};
+    bool aborted_{false};
     bool adopted_{false};
     std::atomic<bool> is_adopted_atomic_{false};
+    std::atomic<int64_t> last_active_ms_{hy2_io::steady_now_ms()};
 
     std::weak_ptr<EngineMailbox> mailbox_;
     uint64_t conn_id_{0};
@@ -1856,8 +2028,7 @@ struct Hy2Inbound::Impl {
         if (!sctx || sctx->stream_closed) return;
         release_adopted_tcp_fd(sctx);
         if (sctx->stream) {
-            lsquic_stream_shutdown(sctx->stream, 2);
-            lsquic_stream_close(sctx->stream);
+            hy2_lsquic_stream_reset_and_close(sctx->stream);
         }
     }
 
@@ -2103,7 +2274,7 @@ struct Hy2Inbound::Impl {
             sctx->poller_token = 0;
             ::close(sctx->adopted_fd);
             sctx->adopted_fd = -1;
-            lsquic_stream_close(sctx->stream);
+            hy2_lsquic_stream_reset_and_close(sctx->stream);
             return;
         }
         poller_targets.insert_or_assign(
@@ -2232,7 +2403,22 @@ struct Hy2Inbound::Impl {
             return;
         }
         if (t->fallback_stream) {
-            t->fallback_stream->push_from_engine(payload, len);
+            if (!t->fallback_stream->push_from_engine(payload, len)) {
+                const uint32_t sid = t->route ? t->route->session_id : 0;
+                const std::string addr =
+                    t->route ? t->route->address : std::string{};
+                retire_udp_target(cctx, t);
+                std::string_view host_sv;
+                uint16_t port = 0;
+                if (!addr.empty() &&
+                    hy2_io::split_hy2_address_sv(addr, host_sv, port)) {
+                    ServerUdpTarget* fresh = resolve_or_spawn_udp_target(
+                        cctx, sid, addr, host_sv, port);
+                    if (fresh && fresh->fallback_stream) {
+                        (void)fresh->fallback_stream->push_from_engine(payload, len);
+                    }
+                }
+            }
         }
     }
 
@@ -2690,8 +2876,7 @@ struct Hy2Inbound::Impl {
         if (sctx->mode == ServerStreamCtx::Mode::Undecided) [[unlikely]] {
             if (hy2_lsquic_stream_is_raw(s)) {
                 if (!sctx->conn_ctx->is_auth_current()) {
-                    lsquic_stream_shutdown(s, 2);
-                    lsquic_stream_close(s);
+                    hy2_lsquic_stream_reset_and_close(s);
                     return;
                 }
                 sctx->mode = ServerStreamCtx::Mode::RawTcp;
@@ -2765,26 +2950,25 @@ struct Hy2Inbound::Impl {
             sctx->req_buf.data(), sctx->req_buf.size(), host, port, consumed);
         if (fp == FrameParse::NeedMore) {
             if (sctx->req_buf.size() > kMaxAddressLen + kMaxPaddingLen + 32) {
-                lsquic_stream_close(s);
+                hy2_lsquic_stream_reset_and_close(s);
             }
             return;
         }
         if (fp == FrameParse::UnknownStreamType) {
-            lsquic_stream_shutdown(s, 2);
-            lsquic_stream_close(s);
+            hy2_lsquic_stream_reset_and_close(s);
             return;
         }
         if (fp == FrameParse::Invalid || !sctx->conn_ctx->is_auth_current()) {
             auto err_resp = encode_tcp_response(false, "invalid destination");
             lsquic_stream_write(s, err_resp.data(), err_resp.size());
             lsquic_stream_flush(s);
-            lsquic_stream_close(s);
+            (void)lsquic_stream_shutdown(s, 2);
             return;
         }
 
         auto refs = impl->dispatch_refs;
         if (refs->stopping.load(std::memory_order_acquire)) {
-            lsquic_stream_close(s);
+            hy2_lsquic_stream_reset_and_close(s);
             return;
         }
 
@@ -2844,16 +3028,34 @@ struct Hy2Inbound::Impl {
     }
 
     static void on_reset(lsquic_stream_t* s, lsquic_stream_ctx_t* h,
-                         int /*how*/) {
+                         int how) {
         auto* sctx = reinterpret_cast<ServerStreamCtx*>(h);
         if (!sctx) return;
         if (sctx->adopted_fd >= 0 && sctx->impl) {
-            sctx->impl->release_adopted_tcp_fd(sctx);
-            lsquic_stream_close(s);
+            if (how == 1) {
+                sctx->downlink_eof = true;
+                sctx->fin_sent = true;
+                if (sctx->bridge) {
+                    std::lock_guard<std::mutex> lock(sctx->bridge->mutex);
+                    sctx->bridge->tx_buf.clear();
+                }
+                (void)::shutdown(sctx->adopted_fd, SHUT_RD);
+                (void)lsquic_stream_shutdown(s, 1);
+                sctx->impl->maybe_finish_adopted_tcp(sctx);
+            } else {
+                sctx->impl->abort_adopted_tcp(sctx);
+            }
             return;
         }
         if (sctx->bridge) {
-            sctx->bridge->mark_remote_eof(true);
+            if (how != 1) {
+                sctx->bridge->mark_remote_eof(true);
+                (void)lsquic_stream_shutdown(s, 0);
+            }
+            if (how != 0) {
+                sctx->bridge->mark_write_reset();
+                (void)lsquic_stream_shutdown(s, 1);
+            }
         }
     }
 
@@ -3277,6 +3479,7 @@ bool Hy2Inbound::listen(const std::string& address, uint16_t port,
     settings.es_init_max_stream_data_bidi_local = kHy2InitStreamWindow;
     settings.es_max_cfcw = kHy2MaxConnWindow;
     settings.es_max_sfcw = kHy2MaxStreamWindow;
+    settings.es_idle_timeout = kHy2QuicIdleTimeoutSec;
     settings.es_max_batch_size = static_cast<unsigned>(hy2_io::UdpIoScratch::kBatchSize);
     settings.es_ua = "kerlico/hy2";
     apply_hy2_plpmtu_settings(settings, family, impl_->salamander.enabled());
@@ -3335,8 +3538,15 @@ public:
         bool parked_filled{false};
         bool parked_overflow{false};
         bool closed{false};
+        bool aborted{false};
+        std::atomic<int64_t> last_active_ms{hy2_io::steady_now_ms()};
+
+        void touch() noexcept {
+            last_active_ms.store(hy2_io::steady_now_ms(), std::memory_order_relaxed);
+        }
 
         void deliver_from_engine(const uint8_t* data, size_t len) {
+            touch();
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (closed) return;
@@ -3521,6 +3731,7 @@ public:
         settings.es_init_max_stream_data_bidi_remote = kHy2InitStreamWindow;
         settings.es_max_cfcw = kHy2MaxConnWindow;
         settings.es_max_sfcw = kHy2MaxStreamWindow;
+        settings.es_idle_timeout = kHy2QuicIdleTimeoutSec;
         settings.es_max_batch_size = static_cast<unsigned>(hy2_io::UdpIoScratch::kBatchSize);
         settings.es_ping_period = 15;
         settings.es_ping_without_streams = 1;
@@ -3531,6 +3742,7 @@ public:
         static const struct lsquic_stream_if kClientStreamIf = [] {
             struct lsquic_stream_if sif{};
             sif.on_new_conn = Hy2ClientSession::on_new_conn;
+            sif.on_goaway_received = Hy2ClientSession::on_goaway_received;
             sif.on_conn_closed = Hy2ClientSession::on_conn_closed;
             sif.on_new_stream = Hy2ClientSession::on_new_stream;
             sif.on_read = Hy2ClientSession::on_read;
@@ -3587,13 +3799,27 @@ public:
                !conn_closed_atomic_.load(std::memory_order_acquire);
     }
 
+    bool is_going_away() const noexcept {
+        return going_away_atomic_.load(std::memory_order_acquire);
+    }
+
+    bool can_accept_new_flows() const noexcept {
+        return is_healthy() && !is_going_away();
+    }
+
+    void mark_going_away() noexcept {
+        going_away_atomic_.store(true, std::memory_order_release);
+    }
+
     bool peer_allows_udp() const noexcept {
         return udp_enabled_.load(std::memory_order_acquire);
     }
 
     std::shared_ptr<QuicTcpBridge> open_tcp_stream(const std::string& host,
-                                                   uint16_t port) {
-        if (!is_healthy()) return nullptr;
+                                                   uint16_t port,
+                                                   bool* out_peer_replied = nullptr) {
+        if (out_peer_replied) *out_peer_replied = false;
+        if (!can_accept_new_flows()) return nullptr;
         auto req_frame = encode_tcp_request(host, port);
         if (!req_frame.has_value()) return nullptr;
 
@@ -3601,7 +3827,20 @@ public:
         bridge->tx_buf.push_back(req_frame->data(), req_frame->size());
 
         mailbox_->post_task([this, bridge]() {
-            if (conn_closed_ || !conn_) {
+            if (conn_closed_ || going_away_ || !conn_) {
+                bridge->mark_engine_closed();
+                return;
+            }
+            const enum LSQUIC_CONN_STATUS st =
+                lsquic_conn_status(conn_, nullptr, 0);
+            if (st != LSCONN_ST_CONNECTED) {
+                if (st == LSCONN_ST_GOING_AWAY ||
+                    st == LSCONN_ST_PEER_GOING_AWAY) {
+                    going_away_ = true;
+                    going_away_atomic_.store(true, std::memory_order_release);
+                } else {
+                    conn_closed_atomic_.store(true, std::memory_order_release);
+                }
                 bridge->mark_engine_closed();
                 return;
             }
@@ -3614,16 +3853,19 @@ public:
             return bridge->resp_ready || bridge->engine_closed ||
                    bridge->remote_eof;
         });
+        if (out_peer_replied) {
+            *out_peer_replied = bridge->resp_received;
+        }
         if (!got || !bridge->resp_ok) {
             lock.unlock();
-            bridge->request_fin();
+            bridge->request_abort();
             return nullptr;
         }
         return bridge;
     }
 
     std::pair<uint32_t, std::shared_ptr<UdpAssocQueue>> open_udp_association() {
-        if (!is_healthy() || !peer_allows_udp()) return {0, nullptr};
+        if (!can_accept_new_flows() || !peer_allows_udp()) return {0, nullptr};
         uint32_t sid =
             next_udp_session_id_.fetch_add(1, std::memory_order_relaxed);
         if (sid == 0) {
@@ -3632,6 +3874,7 @@ public:
         auto q = std::make_shared<UdpAssocQueue>();
         {
             std::lock_guard<std::mutex> lock(udp_mutex_);
+            if (!can_accept_new_flows()) return {0, nullptr};
             udp_assocs_.insert_or_assign(sid, q);
             mru_udp_sid_ = sid;
             mru_udp_q_ = q;
@@ -3639,7 +3882,7 @@ public:
         return {sid, q};
     }
 
-    void close_udp_association(uint32_t sid) {
+    void close_udp_association(uint32_t sid, bool is_abort = false) {
         std::shared_ptr<UdpAssocQueue> q;
         {
             std::lock_guard<std::mutex> lock(udp_mutex_);
@@ -3656,6 +3899,10 @@ public:
             {
                 std::lock_guard<std::mutex> lock(q->mutex);
                 q->closed = true;
+                if (is_abort) {
+                    q->aborted = true;
+                    q->packets.clear();
+                }
             }
             q->cv.notify_all();
         }
@@ -3801,6 +4048,7 @@ private:
             {
                 std::lock_guard<std::mutex> lock(q->mutex);
                 q->closed = true;
+                q->aborted = true;
             }
             q->cv.notify_all();
         }
@@ -3829,6 +4077,18 @@ private:
         return reinterpret_cast<lsquic_conn_ctx_t*>(self);
     }
 
+    static void on_goaway_received(lsquic_conn_t* c) {
+        auto* self =
+            reinterpret_cast<Hy2ClientSession*>(lsquic_conn_get_ctx(c));
+        if (!self) return;
+        self->going_away_ = true;
+        self->going_away_atomic_.store(true, std::memory_order_release);
+        for (auto& br : self->pending_tcp_bridges_) {
+            if (br) br->mark_engine_closed();
+        }
+        self->pending_tcp_bridges_.clear();
+    }
+
     static void on_hsk_done(lsquic_conn_t* c, enum lsquic_hsk_status status) {
         auto* self =
             reinterpret_cast<Hy2ClientSession*>(lsquic_conn_get_ctx(c));
@@ -3851,6 +4111,8 @@ private:
                                               lsquic_stream_t* s) {
         auto* self = static_cast<Hy2ClientSession*>(stream_if_ctx);
         if (!s) {
+            self->going_away_ = true;
+            self->going_away_atomic_.store(true, std::memory_order_release);
             if (!self->pending_tcp_bridges_.empty()) {
                 auto br = std::move(self->pending_tcp_bridges_.front());
                 self->pending_tcp_bridges_.pop_front();
@@ -3873,21 +4135,25 @@ private:
         sctx->is_auth = false;
         if (self->pending_tcp_bridges_.empty()) {
             delete sctx;
-            lsquic_stream_close(s);
+            hy2_lsquic_stream_reset_and_close(s);
             return nullptr;
         }
 
         auto bridge = std::move(self->pending_tcp_bridges_.front());
         self->pending_tcp_bridges_.pop_front();
-        sctx->bridge = bridge;
-        self->active_tcp_bridges_.insert_or_assign(
-            reinterpret_cast<uintptr_t>(bridge.get()), bridge);
-
         {
             std::lock_guard<std::mutex> lock(bridge->mutex);
+            if (bridge->aborted || bridge->owner_done) {
+                delete sctx;
+                hy2_lsquic_stream_reset_and_close(s);
+                return nullptr;
+            }
             bridge->stream = s;
             bridge->mailbox = self->mailbox_;
         }
+        sctx->bridge = bridge;
+        self->active_tcp_bridges_.insert_or_assign(
+            reinterpret_cast<uintptr_t>(bridge.get()), bridge);
         lsquic_stream_wantwrite(s, 1);
         lsquic_stream_wantread(s, 1);
         return reinterpret_cast<lsquic_stream_ctx_t*>(sctx);
@@ -4009,7 +4275,7 @@ private:
         if (fp == FrameParse::NeedMore) {
             if (sctx->resp_buf.size() > kMaxMessageLen + kMaxPaddingLen + 32) {
                 if (sctx->bridge) sctx->bridge->mark_remote_eof(true);
-                lsquic_stream_close(s);
+                hy2_lsquic_stream_reset_and_close(s);
             }
             return;
         }
@@ -4017,12 +4283,15 @@ private:
             if (sctx->bridge) {
                 {
                     std::lock_guard<std::mutex> lock(sctx->bridge->mutex);
+                    if (fp == FrameParse::Ok) {
+                        sctx->bridge->resp_received = true;
+                    }
                     sctx->bridge->resp_ready = true;
                     sctx->bridge->resp_ok = false;
                 }
                 sctx->bridge->rx_cv.notify_all();
             }
-            lsquic_stream_close(s);
+            hy2_lsquic_stream_reset_and_close(s);
             return;
         }
 
@@ -4031,6 +4300,7 @@ private:
             bool pause_initial = false;
             {
                 std::lock_guard<std::mutex> lock(sctx->bridge->mutex);
+                sctx->bridge->resp_received = true;
                 sctx->bridge->resp_ready = true;
                 sctx->bridge->resp_ok = true;
                 if (consumed < sctx->resp_buf.size()) {
@@ -4051,11 +4321,17 @@ private:
         std::vector<uint8_t>().swap(sctx->resp_buf);
     }
 
-    static void on_reset(lsquic_stream_t* /*s*/, lsquic_stream_ctx_t* h,
-                         int /*how*/) {
+    static void on_reset(lsquic_stream_t* s, lsquic_stream_ctx_t* h,
+                         int how) {
         auto* sctx = reinterpret_cast<ClientStreamCtx*>(h);
-        if (sctx && sctx->bridge) {
+        if (!sctx || !sctx->bridge) return;
+        if (how != 1) {
             sctx->bridge->mark_remote_eof(true);
+            (void)lsquic_stream_shutdown(s, 0);
+        }
+        if (how != 0) {
+            sctx->bridge->mark_write_reset();
+            (void)lsquic_stream_shutdown(s, 1);
         }
     }
 
@@ -4255,6 +4531,7 @@ private:
     std::shared_ptr<EngineMailbox> mailbox_{std::make_shared<EngineMailbox>()};
     std::atomic<bool> alive_{true};
     std::atomic<bool> conn_closed_atomic_{false};
+    std::atomic<bool> going_away_atomic_{false};
     std::atomic<bool> udp_enabled_{false};
     CompactThread event_thread_;
 
@@ -4263,6 +4540,7 @@ private:
     bool auth_finished_{false};
     bool auth_ok_{false};
     bool conn_closed_{false};
+    bool going_away_{false};
     bool auth_stream_opened_{false};
 
     std::deque<std::shared_ptr<QuicTcpBridge>> pending_tcp_bridges_;
@@ -4290,7 +4568,7 @@ public:
                        std::shared_ptr<QuicTcpBridge> bridge)
         : session_(std::move(session)), bridge_(std::move(bridge)) {}
 
-    ~Hy2ClientTcpStream() override { bridge_->request_fin(); }
+    ~Hy2ClientTcpStream() override { bridge_->request_owner_close(); }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         return bridge_->blocking_read(buffer, capacity);
@@ -4305,6 +4583,8 @@ public:
     }
 
     void close_write() override { bridge_->request_fin(); }
+
+    void abort() override { bridge_->request_abort(); }
 
 private:
     std::shared_ptr<Hy2ClientSession> session_;
@@ -4326,18 +4606,31 @@ public:
               session_id, formatted_dest)) {}
 
     ~Hy2LandingUdpStream() override {
-        session_->close_udp_association(session_id_);
+        session_->close_udp_association(session_id_, false);
     }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         std::unique_lock<std::mutex> lock(queue_->mutex);
-        if (queue_->packets.empty() && !queue_->closed) {
+        while (queue_->packets.empty() && !queue_->closed) {
+            const int64_t now_ms = hy2_io::steady_now_ms();
+            const int64_t last_ms =
+                queue_->last_active_ms.load(std::memory_order_relaxed);
+            const int64_t elapsed_ms = std::max<int64_t>(0, now_ms - last_ms);
+            if (elapsed_ms >= kUdpTargetIdleTimeoutMs) {
+                queue_->closed = true;
+                lock.unlock();
+                session_->close_udp_association(session_id_, false);
+                return 0;
+            }
+            const auto rem =
+                std::chrono::milliseconds(kUdpTargetIdleTimeoutMs - elapsed_ms);
             queue_->parked_dst = buffer;
             queue_->parked_cap = capacity;
             queue_->parked_got = 0;
             queue_->parked_filled = false;
-            const bool ok = queue_->cv.wait_for(lock, kUdpLandingIdleTimeout, [&] {
-                return queue_->parked_filled || !queue_->packets.empty() || queue_->closed;
+            (void)queue_->cv.wait_for(lock, rem, [&] {
+                return queue_->parked_filled || !queue_->packets.empty() ||
+                       queue_->closed;
             });
             queue_->parked_dst = nullptr;
             queue_->parked_cap = 0;
@@ -4352,9 +4645,13 @@ public:
                 queue_->parked_got = 0;
                 return n;
             }
-            if (!ok) return 0;
         }
-        if (queue_->packets.empty()) return 0;
+        if (queue_->packets.empty()) {
+            if (queue_->aborted || aborted_.load(std::memory_order_acquire)) {
+                throw OpenError(OpenError::Kind::Transport);
+            }
+            return 0;
+        }
         auto& front = queue_->packets.front();
         if (front.len > capacity) {
             throw OpenError(OpenError::Kind::Transport);
@@ -4366,10 +4663,32 @@ public:
     }
 
     size_t write(const uint8_t* data, size_t length) override {
+        if (aborted_.load(std::memory_order_acquire)) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+        {
+            std::lock_guard<std::mutex> lock(queue_->mutex);
+            if (queue_->closed) {
+                throw OpenError(OpenError::Kind::Transport);
+            }
+        }
         if (!session_->send_udp_datagram_fast(route_, data, length)) {
             throw OpenError(OpenError::Kind::Transport);
         }
+        queue_->touch();
         return length;
+    }
+
+    void abort() override {
+        aborted_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(queue_->mutex);
+            queue_->closed = true;
+            queue_->aborted = true;
+            queue_->packets.clear();
+        }
+        queue_->cv.notify_all();
+        session_->close_udp_association(session_id_, true);
     }
 
 private:
@@ -4377,6 +4696,7 @@ private:
     uint32_t session_id_;
     std::shared_ptr<Hy2ClientSession::UdpAssocQueue> queue_;
     std::shared_ptr<const hy2_io::PreencodedUdpRoute> route_;
+    std::atomic<bool> aborted_{false};
 };
 
 class Hy2ClientPool {
@@ -4404,37 +4724,65 @@ public:
             throw OpenError(OpenError::Kind::Settings);
         }
 
-        auto session = acquire_authenticated_session();
-        if (!session) {
-            throw OpenError(OpenError::Kind::Transport);
-        }
-
-        if (destination.transport == Transport::Tcp) {
-            auto bridge =
-                session->open_tcp_stream(destination.host, destination.port);
-            if (!bridge) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            auto [session, was_reused] = acquire_authenticated_session();
+            if (!session) {
                 throw OpenError(OpenError::Kind::Transport);
             }
-            return std::make_shared<Hy2LandingTcpStream>(std::move(session),
-                                                         std::move(bridge));
-        }
 
-        auto [sid, queue] = session->open_udp_association();
-        if (!queue) {
+            if (destination.transport == Transport::Tcp) {
+                bool peer_replied = false;
+                auto bridge = session->open_tcp_stream(
+                    destination.host, destination.port, &peer_replied);
+                if (bridge) {
+                    return std::make_shared<Hy2LandingTcpStream>(
+                        std::move(session), std::move(bridge));
+                }
+                if (!peer_replied) {
+                    const bool force_kill =
+                        !session->is_going_away() || !session->is_healthy();
+                    evict_session(session, force_kill);
+                    if (was_reused && attempt == 0) {
+                        continue;
+                    }
+                }
+                throw OpenError(OpenError::Kind::Transport);
+            }
+
+            auto [sid, queue] = session->open_udp_association();
+            if (queue) {
+                return std::make_shared<Hy2LandingUdpStream>(
+                    std::move(session), sid, std::move(queue),
+                    std::move(*formatted_dest));
+            }
+            if (!session->can_accept_new_flows()) {
+                const bool force_kill =
+                    !session->is_going_away() || !session->is_healthy();
+                evict_session(session, force_kill);
+                if (was_reused && attempt == 0) {
+                    continue;
+                }
+            }
             throw OpenError(OpenError::Kind::Transport);
         }
-        return std::make_shared<Hy2LandingUdpStream>(
-            std::move(session), sid, std::move(queue),
-            std::move(*formatted_dest));
+        throw OpenError(OpenError::Kind::Transport);
     }
 
 private:
-    std::shared_ptr<Hy2ClientSession> acquire_authenticated_session() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (active_ && active_->is_healthy()) {
-            return active_;
+    std::pair<std::shared_ptr<Hy2ClientSession>, bool>
+    acquire_authenticated_session() {
+        std::shared_ptr<Hy2ClientSession> evicted;
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (active_) {
+            if (active_->can_accept_new_flows()) {
+                return {active_, true};
+            }
+            evicted = std::move(active_);
         }
-        active_.reset();
+        if (evicted && !evicted->is_going_away()) {
+            evicted->shutdown_session();
+        }
+        evicted.reset();
 
         std::string host = strip_brackets(cfg_.address);
         std::vector<std::string> candidates;
@@ -4443,7 +4791,7 @@ private:
         } else {
             candidates = cfg_.dns->lookup(host);
         }
-        if (candidates.empty()) return nullptr;
+        if (candidates.empty()) return {nullptr, false};
 
         for (const auto& ip : candidates) {
             sockaddr_storage peer_sa{};
@@ -4456,10 +4804,27 @@ private:
                 cfg_, peer_sa, family);
             if (attempt->connect_and_authenticate()) {
                 active_ = attempt;
-                return active_;
+                return {active_, false};
             }
         }
-        return nullptr;
+        return {nullptr, false};
+    }
+
+    void evict_session(const std::shared_ptr<Hy2ClientSession>& bad,
+                       bool force_shutdown) {
+        if (!bad) return;
+        bad->mark_going_away();
+        if (force_shutdown) {
+            bad->shutdown_session();
+        }
+        std::shared_ptr<Hy2ClientSession> evicted;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (active_ == bad) {
+                evicted = std::move(active_);
+            }
+        }
+        evicted.reset();
     }
 
     Hy2LandingConfig cfg_;

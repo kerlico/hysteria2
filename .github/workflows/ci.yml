@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cmake -S . -B build -DKERLICO_SDK_REF=main
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKERLICO_SDK_REF=main
       - run: cmake --build build --parallel 4
       - run: ctest --test-dir build --output-on-failure --no-tests=error
       - name: Check the built-in module and example configuration
