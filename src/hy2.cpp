@@ -960,7 +960,6 @@ struct QuicTcpBridge : std::enable_shared_from_this<QuicTcpBridge> {
                 hy2_lsquic_stream_reset_and_close(st);
                 return;
             }
-            (void)lsquic_stream_shutdown(st, 0);
             if (tx_empty) {
                 (void)lsquic_stream_flush(st);
                 (void)lsquic_stream_shutdown(st, 2);
@@ -1214,8 +1213,28 @@ void drain_quic_stream_to_bridge(lsquic_stream_t* s,
     {
         std::lock_guard<std::mutex> lock(bridge->mutex);
         is_server_stream = (bridge->server_sctx != nullptr);
-        if (!bridge->adopted && (bridge->owner_done || bridge->aborted)) {
+        if (!bridge->adopted && bridge->aborted) {
             shut_read_abandoned = true;
+        } else if (!bridge->adopted && bridge->owner_done) {
+            if (bridge->tx_buf.empty()) {
+                shut_read_abandoned = true;
+            } else {
+                // Drain and discard incoming downlink bytes while uplink `tx_buf` is still
+                // flushing so `cfcw` keeps advancing without sending premature `STOP_SENDING`.
+                for (int rounds = 0; rounds < 4; ++rounds) {
+                    ssize_t n = lsquic_stream_read(s, scratch_64k, scratch_cap);
+                    if (n > 0) {
+                        if (static_cast<size_t>(n) < scratch_cap) break;
+                    } else if (n == 0) {
+                        saw_eof = true;
+                        bridge->saw_quic_eof = true;
+                        break;
+                    } else {
+                        if (errno != EWOULDBLOCK && errno != EAGAIN) saw_err = true;
+                        break;
+                    }
+                }
+            }
         } else if (bridge->rx_pipe.size() >= kMaxStreamBacklog) {
             bridge->rx_paused = true;
             pause_read = true;
@@ -2122,7 +2141,12 @@ struct Hy2Inbound::Impl {
                 const ssize_t nw = lsquic_stream_write(
                     sctx->stream, engine_tcp_downlink_slab.data(), got);
                 if (nw < 0) {
-                    abort_adopted_tcp(sctx);
+                    // Peer may have sent `STOP_SENDING` on the server->client half while
+                    // client->server uplink bytes are still in flight (half-duplex upload).
+                    sctx->downlink_eof = true;
+                    sctx->fin_sent = true;
+                    (void)::shutdown(sctx->adopted_fd, SHUT_RD);
+                    maybe_finish_adopted_tcp(sctx);
                     return;
                 }
                 const size_t accepted = static_cast<size_t>(nw);
