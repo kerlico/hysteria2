@@ -165,6 +165,9 @@ FrameParse try_parse_tcp_response(const uint8_t* data, size_t len, bool& out_ok,
 std::optional<ReassembledDatagram> Hy2UdpReassembler::push_fragment(
     const hy2_io::Hy2UdpFrameSpan& piece, std::string_view host_sv,
     uint16_t port, int64_t now_ms) {
+    if (piece.frag_count == 0 || piece.frag_id >= piece.frag_count) {
+        return std::nullopt;
+    }
     if (!partial_.empty()) {
         partial_.erase_if([&](const uint64_t&, Partial& entry) {
             if (now_ms - entry.started_ms >= kFragmentTtlMs) {
@@ -179,7 +182,24 @@ std::optional<ReassembledDatagram> Hy2UdpReassembler::push_fragment(
                          static_cast<uint64_t>(piece.packet_id);
     Partial* entry = partial_.find(key);
     if (!entry) {
-        if (partial_.size() >= kMaxPartialPackets) return std::nullopt;
+        if (partial_.size() >= kMaxPartialPackets) {
+            uint64_t oldest_key = 0;
+            int64_t oldest_ms = INT64_MAX;
+            bool found_oldest = false;
+            partial_.for_each([&](const uint64_t& k, const Partial& e) {
+                if (!found_oldest || e.started_ms < oldest_ms) {
+                    oldest_key = k;
+                    oldest_ms = e.started_ms;
+                    found_oldest = true;
+                }
+            });
+            if (found_oldest) {
+                if (auto* doomed = partial_.find(oldest_key)) {
+                    total_bytes_ -= doomed->bytes;
+                }
+                partial_.erase(oldest_key);
+            }
+        }
         Partial fresh;
         fresh.started_ms = now_ms;
         fresh.address.assign(piece.address.data(), piece.address.size());
@@ -194,6 +214,8 @@ std::optional<ReassembledDatagram> Hy2UdpReassembler::push_fragment(
 
     if (entry->address != piece.address ||
         entry->parts.size() != piece.frag_count) {
+        total_bytes_ -= entry->bytes;
+        partial_.erase(key);
         return std::nullopt;
     }
     if (entry->present[piece.frag_id]) return std::nullopt;
@@ -321,6 +343,9 @@ ssize_t write_next_pooled_datagram(lsquic_conn_t* c, void* buf, size_t sz,
             lsquic_conn_want_datagram_write(c, 1);
             return -1;
         }
+        active.reset(pool);
+        sync_conn_datagram_want(c, queue, active);
+        return 0;
     } else if (len > 0) {
         auto* out = static_cast<uint8_t*>(buf);
         const hy2_io::DatagramSlab* s = active.slab;
@@ -422,6 +447,9 @@ ssize_t hy2_write_next_datagram(lsquic_conn_t* c, void* buf, size_t sz,
             lsquic_conn_want_datagram_write(c, 1);
             return -1;
         }
+        active = {};
+        lsquic_conn_want_datagram_write(c, !dg_pending.empty());
+        return 0;
     } else if (len) {
         auto* out = static_cast<uint8_t*>(buf);
         const auto& packet = active.packet;

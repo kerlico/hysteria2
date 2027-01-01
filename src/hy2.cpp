@@ -2033,6 +2033,9 @@ bool Hy2Inbound::add_user(const Hy2Account& account) {
     });
     if (duplicate_pw) return false;
     if (auto* prev = impl_->users_by_email.find(account.email)) {
+        if (constant_time_eq(prev->password, account.password)) {
+            return true;
+        }
         if (prev->revoked) prev->revoked->store(true, std::memory_order_release);
     }
     impl_->users_by_email.insert_or_assign(

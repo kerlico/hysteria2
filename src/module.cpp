@@ -25,8 +25,15 @@ Hy2LossMode parse_loss_mode(const std::string& v) {
 std::unique_ptr<InboundNode> make_inbound(const InboundSpec& spec, Outbound& outbound,
                                           Stats& stats, std::string& error) {
     const json& s = spec.settings;
-    auto cert = pem_or_file(str(s, "certificate", "certificateFile"));
-    auto key = pem_or_file(str(s, "privateKey", "keyFile"));
+    std::string cert;
+    std::string key;
+    try {
+        cert = pem_or_file(str(s, "certificate", "certificateFile"));
+        key = pem_or_file(str(s, "privateKey", "keyFile"));
+    } catch (const std::exception& e) {
+        error = e.what();
+        return nullptr;
+    }
     if (cert.empty() || key.empty()) {
         error = "certificate and privateKey are required";
         return nullptr;
@@ -38,7 +45,10 @@ std::unique_ptr<InboundNode> make_inbound(const InboundSpec& spec, Outbound& out
                             parse_loss_mode(str(s, "lossMode", "bbr3LossMode")));
     for (const auto& account : spec.accounts) {
         std::string pw = account.password.empty() ? str(account.fields, "auth") : account.password;
-        inbound->add_user({account.email, pw});
+        if (!inbound->add_user({account.email, pw})) {
+            error = "invalid or duplicate user credentials";
+            return nullptr;
+        }
     }
     if (!inbound->listen(spec.listen, spec.port, cert, key, boolean(s, "allowUdp", true))) {
         error = "listen failed";
@@ -47,7 +57,9 @@ std::unique_ptr<InboundNode> make_inbound(const InboundSpec& spec, Outbound& out
     Hy2Inbound* ptr = inbound.get();
     UserOps ops;
     ops.add = [ptr](const std::string& email, const Settings& us) {
-        return ptr->add_user({email, setting(us, "password", "auth")});
+        std::string pw = setting(us, "password", "pass");
+        if (pw.empty()) pw = setting(us, "auth");
+        return ptr->add_user({email, std::move(pw)});
     };
     ops.remove = [ptr](const std::string& email) { return ptr->remove_user(email); };
     return std::make_unique<OwnedInboundNode<Hy2Inbound>>(std::move(inbound), std::move(ops));
@@ -61,7 +73,12 @@ LandFn make_landing(const LandingSpec& spec, std::string& error) {
     cfg.password = str(s, "password", "auth");
     cfg.server_name = str(s, "serverName", "sni");
     cfg.insecure = boolean(s, "insecure", false);
-    cfg.ca_pem = pem_or_file(str(s, "ca", "caCertificate"));
+    try {
+        cfg.ca_pem = pem_or_file(str(s, "ca", "caCertificate"));
+    } catch (const std::exception& e) {
+        error = e.what();
+        return {};
+    }
     cfg.obfs_password = str(s, "obfsPassword", "obfs");
     cfg.congestion = parse_congestion(str(s, "congestion", "cc"));
     cfg.loss_mode = parse_loss_mode(str(s, "lossMode", "bbr3LossMode"));

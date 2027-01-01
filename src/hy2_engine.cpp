@@ -245,6 +245,7 @@ void init_engine_settings(lsquic_engine_settings& settings, unsigned flags, int 
     settings.es_max_sfcw = kHy2MaxStreamWindow;
     settings.es_idle_timeout = kHy2QuicIdleTimeoutSec;
     settings.es_max_batch_size = static_cast<unsigned>(hy2_io::UdpIoScratch::kBatchSize);
+    settings.es_max_udp_payload_size_rx = salamander ? 2040u : 2048u;
     settings.es_ua = "kerlico/hy2";
     apply_hy2_plpmtu_settings(settings, family, salamander);
     apply_hy2_congestion_settings(settings, congestion, loss_mode);

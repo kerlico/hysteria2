@@ -435,7 +435,7 @@ inline int send_quic_packets_io(int fd, const SalamanderCodec& salamander,
                     ++sent;
                     ++idx;
                 } else {
-                    return -1;
+                    return sent > 0 ? sent : -1;
                 }
             }
         } else {
@@ -445,7 +445,7 @@ inline int send_quic_packets_io(int fd, const SalamanderCodec& salamander,
                 ++sent;
                 ++idx;
             } else {
-                return -1;
+                return sent > 0 ? sent : -1;
             }
         }
     }
@@ -853,16 +853,16 @@ inline bool split_hy2_address_sv(std::string_view address, std::string_view& out
     if (p == 0 || p > 65535u) return false;
 
     const std::string_view raw_host = address.substr(0, colon);
+    if (raw_host.find('\0') != std::string_view::npos) return false;
     if (raw_host.size() >= 2 && raw_host.front() == '[' && raw_host.back() == ']') {
         const std::string_view inner = raw_host.substr(1, raw_host.size() - 2);
-        if (inner.empty()) return false;
-        std::string_view ip_only = inner;
-        const size_t pct = ip_only.find('%');
-        if (pct != std::string_view::npos) ip_only = ip_only.substr(0, pct);
-        if (ip_only.empty() || ip_only.size() >= INET6_ADDRSTRLEN) return false;
+        if (inner.empty() || inner.find('%') != std::string_view::npos ||
+            inner.size() >= INET6_ADDRSTRLEN) {
+            return false;
+        }
         char v6_cstr[INET6_ADDRSTRLEN];
-        std::memcpy(v6_cstr, ip_only.data(), ip_only.size());
-        v6_cstr[ip_only.size()] = '\0';
+        std::memcpy(v6_cstr, inner.data(), inner.size());
+        v6_cstr[inner.size()] = '\0';
         in6_addr v6{};
         if (::inet_pton(AF_INET6, v6_cstr, &v6) != 1) return false;
         out_host = inner;
@@ -900,7 +900,7 @@ inline bool parse_hy2_udp_frame_span(const uint8_t* wire, size_t len,
     out.packet_id = static_cast<uint16_t>((uint16_t(wire[4]) << 8) | wire[5]);
     out.frag_id = wire[6];
     out.frag_count = wire[7];
-    if (out.frag_count == 0 || (out.frag_count > 1 && out.frag_id >= out.frag_count)) {
+    if (out.frag_count == 0 || out.frag_id >= out.frag_count) {
         return false;
     }
     size_t at = 8;
